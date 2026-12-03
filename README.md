@@ -47,8 +47,9 @@ Local-only server, opens on [http://127.0.0.1:8080](http://127.0.0.1:8080).
   editing, undo/redo, `Esc` cancels, `Ctrl+Enter` commits
 - **Live reload:** external edits and git operations show up instantly; unsaved edits are never clobbered
 - **Rendering**: KaTeX math,`\label` chips, natbib citations,
-  siunitx values, booktabs/`\multicolumn` tables, figure images; unknown
-  commands stay visible as chips
+  siunitx values, booktabs/`\multicolumn` tables, figure images, text
+  environments (`flushleft` title blocks, `quote`, `center`) with font
+  declarations; unknown commands stay visible as chips
 - **Git panel**: inline word-level diffs, per-block and multi-file staging, commit, push, discard
 - **Proofreading**: local LanguageTool (downloaded only on your explicit
   request) or an offline spellchecker, one-click fixes

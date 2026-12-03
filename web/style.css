@@ -192,6 +192,32 @@ h1.blk, h2.blk, h3.blk, h4.blk { position: relative; }
   font-family: var(--mono); font-size: 12.5px; padding: 10px 14px; color: #7a6a33;
   white-space: pre-wrap;
 }
+/* environments whose body is text (flushleft title blocks, quote, center, …):
+   rendered like a paragraph in the environment's alignment. The tag names
+   the environment — editor chrome, the block itself is edited as source */
+.envtext { margin: .3em 0; }
+.envtext.env-center { text-align: center; }
+.envtext.env-right { text-align: right; }
+.envtext.env-quote {
+  margin: .8em 2em; padding: .2em 1em; color: var(--panel-ink);
+  border-left: 3px solid var(--panel-line);
+}
+.envtext .envlabel {
+  text-align: right; font-size: .72em; color: var(--muted);
+  font-family: var(--mono); opacity: .5;
+}
+/* font declarations: {\LARGE\bfseries Title} styles the rest of its scope
+   (the size itself is an inline em value — LaTeX sizes are absolute steps).
+   A declaration switched off inside a scope that has it on gets an explicit
+   reset, because the outer <strong>/<em> stays open */
+.al { display: block; }
+.al-center { text-align: center; }
+.al-right { text-align: right; }
+.smallcaps { font-variant: small-caps; }
+.no-bold { font-weight: normal; }
+.no-ital { font-style: normal; }
+.no-mono { font-family: var(--serif); }
+.no-smallcaps { font-variant: normal; }
 h1.blk, h2.blk, h3.blk, h4.blk {
   font-family: var(--serif); margin: 1.1em 0 .35em; line-height: 1.25;
 }

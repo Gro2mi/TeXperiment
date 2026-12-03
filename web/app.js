@@ -216,6 +216,25 @@ const SPACING_CMDS = new Set(['', 'par', 'newline', 'noindent', 'quad', 'qquad',
   'big', 'Big', 'bigl', 'Bigl', 'left', 'right', 'centering', 'small', 'large',
   'normalsize', 'hfill', 'vspace', 'hspace', 'clearpage', 'newpage']);
 
+// font declarations (\LARGE, \bfseries, \centering, …) scope to the rest of
+// their group or environment, so renderInline splits a slice at each one
+// and styles the run that follows. They also sit in SPACING_CMDS: that is
+// the inline editor's plain rendering (see _ceMode)
+const FONT_SIZE_EM = {1: .5, 2: .7, 3: .8, 4: .9, 5: 1.2, 6: 1.44, 7: 1.73,
+  8: 2.07, 9: 2.49};   // LaTeX's size steps relative to \normalsize
+const FONT_DECLS = {
+  tiny: {size: 1}, scriptsize: {size: 2}, footnotesize: {size: 3},
+  small: {size: 4}, normalsize: {size: 0}, large: {size: 5}, Large: {size: 6},
+  LARGE: {size: 7}, huge: {size: 8}, Huge: {size: 9},
+  bfseries: {b: 1}, mdseries: {b: 0},
+  itseries: {i: 1}, slanted: {i: 1}, upshape: {i: 0, sc: 0},
+  ttfamily: {tt: 1}, rmfamily: {tt: 0}, sffamily: {tt: 0},
+  scshape: {sc: 1}, normalfont: {b: 0, i: 0, tt: 0, sc: 0},
+  em: {toggle: 'i'},   // \em switches emphasis: on inside upright, off inside italic
+  centering: {align: 'center'}, raggedright: {align: 'left'},
+  raggedleft: {align: 'right'},
+};
+
 function findUnescaped(s, from, ch) {
   for (let i = from; i < s.length; i++) {
     if (s[i] === '\\') { i++; continue; }
@@ -451,8 +470,106 @@ function renderCitation(cmd, opts, keys) {
 }
 
 let _renderRec = null;  // array: record source-token → html map while rendering
+// true while renderInline builds the inline editor's spans. The editor maps
+// its DOM back to the source token by token, so it keeps the plain chip
+// rendering of declarations and its flat text flow (\par, \\ as before) —
+// styling and line breaks are for the rendered view only
+let _ceMode = false;
 
-function renderInline(src, marks, git) {
+// the top-level font declarations of a source slice: not inside a brace
+// group, math or a comment
+function declCuts(src) {
+  const cuts = [];
+  let i = 0, depth = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '\\') {
+      if (src[i + 1] === '\\') { i += 2; continue; }   // \\ line break
+      const m = /^\\([a-zA-Z]+)\*?/.exec(src.slice(i));
+      if (!m) { i += 2; continue; }                     // escaped char
+      if (depth === 0 && FONT_DECLS[m[1]]) {
+        cuts.push({s: i, e: i + m[0].length, name: m[1]});
+      }
+      i += m[0].length;
+      continue;
+    }
+    if (c === '$') {
+      const d = src[i + 1] === '$' ? '$$' : '$';
+      const j = src.indexOf(d, i + d.length);
+      if (j < 0) return cuts;
+      i = j + d.length;
+      continue;
+    }
+    if (c === '%') {
+      const j = src.indexOf('\n', i);
+      if (j < 0) return cuts;
+      i = j + 1;
+      continue;
+    }
+    if (c === '{') depth++;
+    else if (c === '}') depth = Math.max(0, depth - 1);
+    i++;
+  }
+  return cuts;
+}
+
+// git annotations of a run that starts right after a declaration: the diff
+// offsets of a slice shifted to the run, plus any text deleted where the
+// declaration now sits (it would fall between the runs otherwise)
+function runGit(git, declFrom, from, to) {
+  if (!git) return null;
+  const g = shiftGit(git, from, to - from);
+  const moved = git.dels.filter(d => d.s >= declFrom && d.s < from)
+    .map(d => ({s: 0, text: d.text}));
+  if (!moved.length) return g;
+  return {adds: g ? g.adds : [], dels: moved.concat(g ? g.dels : [])};
+}
+
+// the elements for what st changes against the enclosing scope. Each wrap
+// goes around the previous ones, so the order here is innermost first:
+// alignment ends up outside size, size outside weight
+function wrapRun(html, st, base) {
+  let out = html;
+  if (!!st.sc !== !!base.sc) out = st.sc ? `<span class="smallcaps">${out}</span>` : `<span class="no-smallcaps">${out}</span>`;
+  if (!!st.i !== !!base.i) out = st.i ? `<em>${out}</em>` : `<span class="no-ital">${out}</span>`;
+  if (!!st.b !== !!base.b) out = st.b ? `<strong>${out}</strong>` : `<span class="no-bold">${out}</span>`;
+  if (!!st.tt !== !!base.tt) out = st.tt ? `<code>${out}</code>` : `<span class="no-mono">${out}</span>`;
+  if ((st.size || 0) !== (base.size || 0)) {
+    // relative to the enclosing declared size: LaTeX sizes are absolute
+    const em = Math.round((FONT_SIZE_EM[st.size] || 1) /
+      (FONT_SIZE_EM[base.size] || 1) * 1000) / 1000;
+    out = `<span class="fs" style="font-size:${em}em">${out}</span>`;
+  }
+  if (st.align !== base.align) {
+    out = `<span class="al al-${st.align || 'left'}">${out}</span>`;
+  }
+  return out;
+}
+
+// a slice with top-level font declarations: the run after each one renders
+// in the style the declarations leave behind. A run is wrapped in what its
+// style changes against the enclosing scope st — an attribute switched OFF
+// inside a scope that has it on needs the explicit reset, the outer
+// <strong> stays open. Empty runs (back-to-back declarations) emit nothing
+function renderDeclRuns(src, marks, git, st, cuts) {
+  const base = st || {};
+  let cur = base, from = 0, declFrom = 0, out = '';
+  const run = to => {
+    const html = renderInline(src.slice(from, to),
+      shiftMarks(marks, from, to - from), runGit(git, declFrom, from, to), cur);
+    out += html.trim() ? wrapRun(html, cur, base) : html;
+  };
+  for (const c of cuts) {
+    if (c.s > from) { run(c.s); declFrom = c.s; }
+    const d = FONT_DECLS[c.name];
+    cur = d.toggle ? {...cur, [d.toggle]: !cur[d.toggle]} : {...cur, ...d};
+    from = c.e;
+  }
+  run(src.length);
+  return out;
+}
+
+function renderInline(src, marks, git, st) {
   marks = marks || [];
   const adds = git && git.adds ? git.adds : [];
   const dels = git && git.dels ? git.dels : [];
@@ -474,6 +591,11 @@ function renderInline(src, marks, git) {
   // html (nested renderInline calls — e.g. footnotes — never record)
   const rec = _renderRec;
   _renderRec = null;
+  // font declarations: styled runs instead of chips (rendered view only)
+  if (!_ceMode) {
+    const cuts = declCuts(src);
+    if (cuts.length) return renderDeclRuns(src, marks, git, st, cuts);
+  }
   let tokS = i, tokR = 0;
   while (i < n) {
     if (rec) {
@@ -510,6 +632,19 @@ function renderInline(src, marks, git) {
       if (!m) { // escaped char like \% \& \$ \_ \#
         if (i + 1 < n) {
           const nx = src[i + 1];
+          // \\ or \\[len]: ends the line (rendered view only — the inline
+          // editor keeps the literal backslash atom)
+          if (nx === '\\' && !_ceMode) {
+            let j = i + 2;
+            if (src[j] === '*') j++;
+            if (src[j] === '[') {
+              const close = findUnescaped(src, j + 1, ']');
+              if (close > 0) j = close + 1;
+            }
+            out += '<br>';
+            i = j;
+            continue;
+          }
           // \, \; \: are spacing commands (thin/medium space) — render
           // as space; \! is negative space — renders nothing
           if (',;:'.includes(nx)) { out += ' '; i += 2; }
@@ -563,7 +698,7 @@ function renderInline(src, marks, git) {
           if (g2) {
             const inner = renderInline(g2.body,
               shiftMarks(marks, g2.bodyStart, g2.body.length),
-              shiftGit(git, g2.bodyStart, g2.body.length));
+              shiftGit(git, g2.bodyStart, g2.body.length), st);
             out += `<span style="color:${esc(col)}">${inner}</span>`;
             i = g2.end;
             continue;
@@ -574,7 +709,7 @@ function renderInline(src, marks, git) {
         const g = readGroup(src, after);
         if (g) {
           if (cmd === 'footnote') {
-            out += `<sup class="fn" title="footnote">${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length))}</sup>`;
+            out += `<sup class="fn" title="footnote">${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length), st)}</sup>`;
           } else if (['ref', 'eqref'].includes(cmd)) {
             // reference to a labelled block — hover highlights it, click jumps.
             // dark red when the label doesn't exist (same test as the jump)
@@ -598,13 +733,13 @@ function renderInline(src, marks, git) {
               out += `<code>${esc(u)}</code>`;
             }
           } else if (cmd === 'textbf') {
-            out += `<strong>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length))}</strong>`;
+            out += `<strong>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length), st)}</strong>`;
           } else if (cmd === 'texttt') {
             out += `<code>${esc(g.body)}</code>`;
           } else if (cmd === 'underline') {
-            out += `<u>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length))}</u>`;
+            out += `<u>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length), st)}</u>`;
           } else { // textit, emph, text, textrm, mbox
-            out += `<em>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length))}</em>`;
+            out += `<em>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length), st)}</em>`;
           }
           i = g.end;
           continue;
@@ -621,7 +756,7 @@ function renderInline(src, marks, git) {
             const url2 = u.body.trim();
             const inner = renderInline(t.body,
               shiftMarks(marks, t.bodyStart, t.body.length),
-              shiftGit(git, t.bodyStart, t.body.length));
+              shiftGit(git, t.bodyStart, t.body.length), st);
             if (/^https?:\/\//i.test(url2)) {
               out += `<a class="rtlink" href="${esc(url2)}" ` +
                 `target="_blank" rel="noopener noreferrer">${inner}</a>`;
@@ -640,9 +775,14 @@ function renderInline(src, marks, git) {
         continue;
       }
       if (SPACING_CMDS.has(cmd)) {
-        out += (cmd === 'quad' || cmd === 'qquad') ? '&nbsp;&nbsp;'
-          : (cmd === 'newline' ? '<br>'
-            : (cmd.startsWith('neg') ? '' : ' '));
+        let rep = ' ';
+        if (cmd === 'quad' || cmd === 'qquad') rep = '&nbsp;&nbsp;';
+        else if (cmd === 'newline') rep = '<br>';
+        // \par ends the paragraph: a line break in the rendered view; the
+        // inline editor keeps its flat text flow
+        else if (cmd === 'par' && !_ceMode) rep = '<br>';
+        else if (cmd.startsWith('neg')) rep = '';
+        out += rep;
         i = after;
         const g = readGroup(src, after); // consume arg of vspace/hspace
         if (g && ['vspace', 'hspace'].includes(cmd)) i = g.end;
@@ -654,7 +794,7 @@ function renderInline(src, marks, git) {
         // space before it, so the title breaks onto its own line
         const g = readGroup(src, after);
         if (g) {
-          out += `<span class="runin"><strong>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length))}</strong> </span>`;
+          out += `<span class="runin"><strong>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length), st)}</strong> </span>`;
           i = g.end;
           continue;
         }
@@ -725,7 +865,7 @@ function renderInline(src, marks, git) {
       const off = g ? g.bodyStart : i + 1;
       const len = g ? g.body.length : n - off;
       out += renderInline(body, shiftMarks(marks, off, len),
-        shiftGit(git, off, len));
+        shiftGit(git, off, len), st);
       i = g ? g.end : n;
     } else if (c === '}') {
       out += esc(c); i++;  // stray closing brace — keep it visible
@@ -1744,8 +1884,64 @@ function renderBlockContent(b) {
         `</figure>`;
     }
     default:
-      return `<div class="envcard">environment: <b>${esc((b.meta && b.meta.name) || '?')}</b>\n${esc(b.source)}</div>`;
+      return renderEnv(b);
   }
+}
+
+// environments whose body is ordinary typeset text: rendered like a
+// paragraph, in the environment's own alignment. Every other environment —
+// code listings, drawings, unknown names — keeps the raw-source card:
+// unknown markup is shown, never guessed
+const TEXT_ENVS = new Set([
+  'center', 'flushleft', 'flushright',
+  'quote', 'quotation', 'verse', 'abstract',
+  'minipage', 'titlepage', 'sloppypar',
+  'adjustwidth', 'adjustwidth*', 'multicols', 'multicols*',
+  'leftbar', 'framed', 'oframed', 'shaded', 'shaded*', 'snugshade', 'snugshade*',
+  // theorem-like bodies (amsthm and friends use these names by convention)
+  'theorem', 'lemma', 'corollary', 'proposition', 'definition', 'example',
+  'proof', 'remark', 'note', 'claim', 'fact', 'observation', 'assumption',
+  'hypothesis', 'problem', 'solution', 'exercise', 'conjecture', 'notation',
+  'summary', 'acknowledgement', 'acknowledgements',
+]);
+const ENV_ALIGN = {center: 'center', flushright: 'right'};
+const QUOTE_ENVS = new Set(['quote', 'quotation', 'verse', 'abstract']);
+
+// the body of an environment block: after \begin{name} (a begin line that
+// holds nothing but arguments is dropped — \begin{minipage}[t]{0.5\linewidth})
+// and before \end{name}. null when the source does not have that shape
+function envBody(src, name) {
+  const nm = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const bm = new RegExp('^\\s*\\\\begin\\{' + nm + '\\}').exec(src);
+  const em = new RegExp('\\\\end\\{' + nm + '\\}[ \\t\\r]*$').exec(src);
+  if (!bm || !em) return null;
+  let start = bm[0].length;
+  const eol = src.indexOf('\n', start);
+  if (eol >= 0 && /^[ \t]*(?:\[[^\]\n]*\]|\{[^{}\n]*\})*[ \t]*(?:%[^\n]*)?$/.test(src.slice(start, eol))) {
+    start = eol + 1;
+  }
+  let end = em.index;
+  // the line break(s) before \end are separators, not text (CRLF too)
+  while (end > start && (src[end - 1] === '\n' || src[end - 1] === '\r')) end--;
+  return {text: src.slice(start, end), start};
+}
+
+function renderEnv(b) {
+  // the name comes from the source, so the source editor's live preview
+  // follows a renamed environment before the block is saved
+  const bm = /^\s*\\begin\{([A-Za-z]+\*?)\}/.exec(b.source);
+  const name = bm ? bm[1] : ((b.meta && b.meta.name) || '?');
+  const body = TEXT_ENVS.has(name) ? envBody(b.source, name) : null;
+  if (!body) {
+    return `<div class="envcard">environment: <b>${esc(name)}</b>\n${esc(b.source)}</div>`;
+  }
+  const cls = 'rtext envtext' +
+    (ENV_ALIGN[name] ? ' env-' + ENV_ALIGN[name] : '') +
+    (QUOTE_ENVS.has(name) ? ' env-quote' : '');
+  const len = body.text.length;
+  return `<div class="${cls}"><div class="envlabel">${esc(name)}</div>` +
+    renderInline(body.text, shiftMarks(proofMarksFor(b), body.start, len),
+      shiftGit(gitMarksFor(b), body.start, len)) + '</div>';
 }
 
 // image fallback: try common extensions before giving up
@@ -2592,10 +2788,12 @@ function srcToText(s) {
 function ceDisplayGroups(src) {
   const toks = [];
   _renderRec = toks;
+  _ceMode = true;
   try {
     renderInline(src);
   } finally {
     _renderRec = null;
+    _ceMode = false;
   }
   const groups = [];
   let g = null;

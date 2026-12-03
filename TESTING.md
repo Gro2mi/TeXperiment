@@ -179,6 +179,12 @@ is reachable via `window.eval`). Four suites:
   expansion, proof squiggles and green/red git marks with exact
   whitespace-collapsed `data-full` behavior; brace readers
   (`readGroup(s)`, `findUnescaped`, `groupEndAt`).
+- `env-text.test.js` — text environments (`flushleft` title blocks,
+  `quote`, `center`, `minipage`) render their body while code/unknown
+  environments keep the raw card; font declarations (`\LARGE`,
+  `\bfseries`, `\centering`) scope like LaTeX groups, `\par`/`\\` break
+  the line, proof/git marks survive a declaration; and the inline editor
+  keeps its chip rendering and byte-exact source round-trip (editor mode).
 - `siunitx.test.js` — `groupDigits`, `renderUnit`, `siUnitToMath`
   (per-exponents, prefix fusing, `{}^` anchoring), `expandSiunitxMath`
   incl. option skipping, malformed-input pass-through and no

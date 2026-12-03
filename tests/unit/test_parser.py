@@ -114,6 +114,22 @@ def test_unknown_env_meta_name():
     assert b[3] == {'name': 'quote'}
 
 
+def test_title_block_is_one_env_block():
+    # the frontend renders a known text environment from its meta.name and
+    # reads the body out of the block source: a flushleft title block must
+    # stay ONE env block spanning \begin..\end exactly, the trailing
+    # \vspace a paragraph of its own
+    text = ('\\begin{flushleft}\n  {\\LARGE\\bfseries Title}\\par\n'
+            '  Author\n\\end{flushleft}\n\\vspace{1em}\n')
+    blocks = parse_file(text)
+    assert_spans_valid(text, blocks)
+    assert [b[0] for b in blocks] == ['env', 'paragraph']
+    typ, s, e, meta = blocks[0]
+    assert meta == {'name': 'flushleft'}
+    assert text[s:e] == ('\\begin{flushleft}\n  {\\LARGE\\bfseries Title}\\par\n'
+                         '  Author\n\\end{flushleft}')
+
+
 def test_commented_out_env_is_not_markup():
     # the whole \begin{itemize} sits behind % — must stay one comment block
     blocks = parse_file('% \\begin{itemize}\n% \\item hidden\n'
