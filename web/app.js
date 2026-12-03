@@ -2783,8 +2783,12 @@ function srcToText(s) {
   return esc(s).replace(/\n/g, ' ').replace(/~/g, ' ');
 }
 
-// split the source into display groups: plain runs (text == source) and
-// atomic runs (commands/math — rendered, non-editable)
+// split the source into display groups: plain runs (text == source), dash
+// runs and atomic runs (commands/math — rendered, non-editable). A dash run
+// renders as ONE character for two or three hyphens, which breaks the
+// plain runs' text == source rule the read-back relies on — so it gets a
+// span of its own (still plain text to the caret): edits in the runs next
+// to it cannot touch it, and it reads back as hyphens (register #17)
 function ceDisplayGroups(src) {
   const toks = [];
   _renderRec = toks;
@@ -2800,7 +2804,22 @@ function ceDisplayGroups(src) {
   const flush = () => { if (g) { groups.push(g); g = null; } };
   for (const t of toks) {
     const slice = src.slice(t.s0, t.s1);
-    if (!/[\\$]/.test(slice)) {
+    if (/^-{2,3}$/.test(slice)) {
+      // the whitespace before the dash travels with it: a plain span must
+      // not end in a space — typing right before such a space makes the
+      // browser replace it with a non-breaking space, which would be saved
+      let s0 = t.s0, html = t.html;
+      const lead = g ? /[\s~]+$/.exec(src.slice(g.s0, g.s1)) : null;
+      if (lead) {
+        s0 -= lead[0].length;
+        html = lead[0].replace(/[\n~]/g, ' ') + html;
+        g.s1 = s0;
+        g.html = g.html.slice(0, -lead[0].length);
+        if (g.s0 === g.s1) g = null;
+      }
+      flush();
+      groups.push({kind: 'plain', s0, s1: t.s1, html, dash: true});
+    } else if (!/[\\$]/.test(slice)) {
       if (g && g.kind === 'plain') { g.s1 = t.s1; g.html += t.html; }
       else { flush(); g = {kind: 'plain', s0: t.s0, s1: t.s1, html: t.html}; }
     } else {
@@ -2835,6 +2854,7 @@ function ceRender(ref) {
     } else {
       sp.dataset.kind = 'plain';
       sp.innerHTML = g.html;
+      if (g.dash) sp.dataset.dash = '1';
     }
     ref.ec.append(sp);
   }
@@ -2844,13 +2864,20 @@ function ceSpans(ref) {
   return [...ref.ec.querySelectorAll('[data-s0]')];
 }
 
+// how the slice of a dash span looks as DOM text: spaces for its newlines
+// and ties, one typographic character per hyphen run
+function dashSpanText(s) {
+  return srcToText(s).replace(/---/g, '—').replace(/--/g, '–');
+}
+
 // rebuild the source from the edited DOM: atomic spans carry their exact
 // slice; plain/raw spans map text 1:1 (esc is per-char; whitespace runs
-// become plain spaces only in spans the user actually edited). The walk
-// must follow the ce's child nodes IN ORDER and take bare text nodes
-// literally: after select-all + type the browser REPLACES the spans with
-// one plain text node, and a spans-only read returned '' — the typed
-// text was silently dropped and an empty source committed.
+// become plain spaces only in spans the user actually edited); a dash span
+// turns its typographic dashes back into hyphens. The walk must follow the
+// ce's child nodes IN ORDER and take bare text nodes literally: after
+// select-all + type the browser REPLACES the spans with one plain text
+// node, and a spans-only read returned '' — the typed text was silently
+// dropped and an empty source committed.
 function ceSourceFromDom(ref) {
   let src = '';
   const walk = node => {
@@ -2860,6 +2887,14 @@ function ceSourceFromDom(ref) {
       if (n.dataset && n.dataset.s0 !== undefined) {
         const text = n.textContent;
         if (n.dataset.kind === 'atomic') { src += n.dataset.src; continue; }
+        if (n.dataset.dash) {
+          const slice = n.dataset.src;
+          // edited: whatever was typed before or after the dash inside
+          // this span — the dashes themselves are the source's hyphens
+          src += text === dashSpanText(slice) ? slice
+            : text.replace(/—/g, '---').replace(/–/g, '--');
+          continue;
+        }
         src += text === srcToText(n.dataset.src) ? n.dataset.src : text;
         continue;  // a span owns its text — never descend into it
       }

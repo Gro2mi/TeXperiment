@@ -393,3 +393,27 @@ surrounding code — entries move out when fixed:
     click, and panel node identity across an unchanged refresh (the
     poll-based first draft passed vacuously — an immediate check races
     the still-pending rebuild; it now waits out the whole fetch chain).
+17. **Fixed** (title-page pass): the inline editor showed `--`/`---` as
+    one typographic character inside a plain span whose text is
+    otherwise the source. The read-back trusts a span's DOM text
+    whenever it differs from its source slice, so one keystroke anywhere
+    in the paragraph saved `–`/`—` into the `.tex` file (red in a real
+    browser: typing after `2016--2025` rewrote every dash in the
+    paragraph). A dash run now gets a span of its own — still plain
+    text to the caret, still displayed as `–`/`—` so the click-to-caret
+    mapping is unchanged — that reads back as hyphens whatever was
+    typed around it. The whitespace before a dash travels with it:
+    Chromium replaces a span-final space with U+00A0 when text is typed
+    right before it (a first attempt without that rule saved
+    `2025XY<NBSP> ---`). Pinned in `ce-source-from-dom.test.js`.
+18. Open (inline editor, CRLF files): a plain span's DOM text never
+    holds the source's `\r` (the HTML parser normalises CR to LF when
+    the span is built), so the read-back's "unedited span" test fails
+    for every span of a CRLF file. Typing one word in a CRLF paragraph
+    through the inline editor turns that paragraph's `\r\n` into `\n`
+    plus a space after each break (real browser: a 9-line file went
+    from 9 CRLF to 7 CRLF + 2 LF). Same root cause as #17 — displayed
+    text differs from the source. Fix options: compare against the
+    CR-normalised slice for unedited spans and restore the block's
+    line-ending convention on commit, or keep `\r` out of plain spans.
+    Not fixed; reproduces on `main`.
