@@ -344,6 +344,12 @@ test('quick editing: table cells on single click, heading title, full-editor upg
       .toBe('center');
     await page.keyboard.press('Escape');
     await cce.waitFor({state: 'detached'});
+
+    // the heading rename persists on disk — restore it: the demo project
+    // is shared by this worker's tests, and an unreverted rename used to
+    // make the section-collapse test (which matched the title) flake
+    srv.writeProjectFile(sec.file, srv.readProjectFile(sec.file)
+      .replace(BS0 + 'section{Renamed section}', BS0 + 'section{Introduction}'));
   });
 
 test('list quick edit: single click edits items, Enter adds, Backspace removes',
@@ -868,13 +874,14 @@ test('the section collapse chevron hides and restores a section',
     await page.goto(srv.baseUrl);
     await settleForEditing(page);
     await exitSbsMode(page);
-    const intro = page.locator('.block.b-section',
-      {hasText: 'Introduction'});
-    await intro.locator('button.collapsebtn').click();
+    // title-agnostic: other tests rename headings, this one only needs
+    // SOME section to collapse and come back
+    const section = page.locator('.block.b-section').first();
+    await section.locator('button.collapsebtn').click();
     // collapsed blocks are display:none — assert on DOM presence
     await expect.poll(() => page.locator('.block.b-collapsed').count(),
       {timeout: 8000}).toBeGreaterThanOrEqual(2);
-    await intro.locator('button.collapsebtn').click();
+    await section.locator('button.collapsebtn').click();
     await expect(page.locator('.block.b-collapsed')).toHaveCount(0,
       {timeout: 8000});
   });

@@ -5,7 +5,7 @@
 // ~/.texperiment config or proof dictionaries.
 import {spawn} from 'node:child_process';
 import {execFileSync} from 'node:child_process';
-import {cpSync, mkdtempSync, readFileSync, existsSync} from 'node:fs';
+import {cpSync, mkdtempSync, readFileSync, writeFileSync, existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -106,6 +106,9 @@ export async function startServer() {
     },
     readProjectFile(rel) {
       return readFileSync(join(projDir, rel), 'utf8');
+    },
+    writeProjectFile(rel, source) {
+      writeFileSync(join(projDir, rel), source);
     },
     fileExists(rel) {
       return existsSync(join(projDir, rel));
