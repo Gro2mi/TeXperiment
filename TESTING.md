@@ -417,3 +417,21 @@ surrounding code — entries move out when fixed:
     CR-normalised slice for unedited spans and restore the block's
     line-ending convention on commit, or keep `\r` out of plain spans.
     Not fixed; reproduces on `main`.
+19. **Fixed** (title-page pass): the git-diff view showed a deleted word
+    up to three times when it sat inside a brace group or a command
+    argument — `{\textbf{Hello brave world}}` rendered the placeholder
+    inside the `<strong>`, again after the `\textbf` token and again
+    after the group (real browser, real repository: three placeholders
+    per deleted word). `renderInline` renders such bodies with a nested
+    call that already shows the deletions in place; the enclosing loop
+    then flushed them a second time once the position had passed. The
+    nested call receives exactly the deletions inside its range
+    (`shiftGit`) and emits all of them (the per-token flush, the trailing
+    flush, or `runGit` for a body that starts with a font declaration),
+    so the enclosing loop now steps over the range a nested call showed
+    itself. Unchanged on purpose: deletions in arguments that are not
+    rendered nested (`\cite`, `\label`, `\url`, `\texttt`) still show
+    after the token. Pinned in `render-inline.test.js`; a randomized
+    differential against the previous renderer (20,000 inputs, ~29,600
+    deletions, five seeds) found every deletion exactly once and no
+    other difference.

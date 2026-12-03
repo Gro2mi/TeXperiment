@@ -574,13 +574,25 @@ function renderInline(src, marks, git, st) {
   const adds = git && git.adds ? git.adds : [];
   const dels = git && git.dels ? git.dels : [];
   let di = 0, ai = 0;
+  const emitDel = d => {
+    const full = d.text.replace(/\s+/g, ' ').trim();
+    const shown = full.length > 60 ? full.slice(0, 60) + '…' : full;
+    out += `<span class="git-del" data-full="${esc(full).replace(/"/g, '&quot;')}">${esc(shown)}</span>`;
+  };
+  // source ranges whose deletions a nested call (brace group, command
+  // argument) showed itself: the next flush steps over them instead of
+  // showing them again (register #19)
+  let shownByNested = [];
+  const delsShownInside = (bodyStart, len) => {
+    shownByNested.push([bodyStart, bodyStart + len]);
+  };
   const flushDels = () => {
     while (di < dels.length && dels[di].s <= i) {
       const d = dels[di++];
-      const full = d.text.replace(/\s+/g, ' ').trim();
-      const shown = full.length > 60 ? full.slice(0, 60) + '…' : full;
-      out += `<span class="git-del" data-full="${esc(full).replace(/"/g, '&quot;')}">${esc(shown)}</span>`;
+      if (shownByNested.some(r => d.s >= r[0] && d.s < r[1])) continue;
+      emitDel(d);
     }
+    shownByNested = [];
   };
   marks = marks || [];
   let mi = 0;
@@ -700,6 +712,7 @@ function renderInline(src, marks, git, st) {
               shiftMarks(marks, g2.bodyStart, g2.body.length),
               shiftGit(git, g2.bodyStart, g2.body.length), st);
             out += `<span style="color:${esc(col)}">${inner}</span>`;
+            delsShownInside(g2.bodyStart, g2.body.length);
             i = g2.end;
             continue;
           }
@@ -741,6 +754,11 @@ function renderInline(src, marks, git, st) {
           } else { // textit, emph, text, textrm, mbox
             out += `<em>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length), st)}</em>`;
           }
+          // the argument of cite/label/url/texttt is not rendered nested:
+          // its deletions are still this loop's to show
+          if (!['cite', 'label', 'url', 'texttt'].includes(cmd)) {
+            delsShownInside(g.bodyStart, g.body.length);
+          }
           i = g.end;
           continue;
         }
@@ -763,6 +781,7 @@ function renderInline(src, marks, git, st) {
             } else {
               out += inner;
             }
+            delsShownInside(t.bodyStart, t.body.length);
             i = t.end;
             continue;
           }
@@ -795,6 +814,7 @@ function renderInline(src, marks, git, st) {
         const g = readGroup(src, after);
         if (g) {
           out += `<span class="runin"><strong>${renderInline(g.body, shiftMarks(marks, g.bodyStart, g.body.length), shiftGit(git, g.bodyStart, g.body.length), st)}</strong> </span>`;
+          delsShownInside(g.bodyStart, g.body.length);
           i = g.end;
           continue;
         }
@@ -866,6 +886,7 @@ function renderInline(src, marks, git, st) {
       const len = g ? g.body.length : n - off;
       out += renderInline(body, shiftMarks(marks, off, len),
         shiftGit(git, off, len), st);
+      delsShownInside(off, len);
       i = g ? g.end : n;
     } else if (c === '}') {
       out += esc(c); i++;  // stray closing brace — keep it visible

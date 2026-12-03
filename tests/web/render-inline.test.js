@@ -118,6 +118,44 @@ describe('renderInline proof and git marks', () => {
     expect(out).toBe('<span class="git-add">new</span>' +
       '<span class="git-del" data-full="old">old</span> words here');
   });
+
+  // regression (register #19): a deletion inside a brace group or a command
+  // argument showed twice — the nested call rendered it in place, then the
+  // enclosing loop flushed it again once its position had passed it
+  it('a deletion inside a brace group shows once, at its place', () => {
+    const git = {adds: [], dels: [{s: 1, text: 'old '}]};
+    expect(w.renderInline('{\\textbf{Hello world}}', null, git)).toBe(
+      '<span class="git-del" data-full="old">old</span><strong>Hello world</strong>');
+    expect(w.renderInline('{Hello world}', null, git)).toBe(
+      '<span class="git-del" data-full="old">old</span>Hello world');
+  });
+
+  it('a deletion inside a command argument shows once, inside it', () => {
+    // \textbf{Hello brave world} → \textbf{Hello world}: " brave" sat after "Hello"
+    expect(w.renderInline('\\textbf{Hello world}', null,
+      {adds: [], dels: [{s: 13, text: ' brave'}]})).toBe(
+      '<strong>Hello<span class="git-del" data-full="brave">brave</span> world</strong>');
+    // \emph{b} nested in a styled run
+    expect(w.renderInline('{\\bfseries a \\emph{b} c}', null,
+      {adds: [], dels: [{s: 19, text: 'old'}]})).toBe(
+      '<strong> a <em><span class="git-del" data-full="old">old</span>b</em> c</strong>');
+    // a footnote argument, the deletion after its first letter
+    expect(w.renderInline('a\\footnote{note} b', null,
+      {adds: [], dels: [{s: 12, text: 'old'}]})).toBe(
+      'a<sup class="fn" title="footnote">n' +
+      '<span class="git-del" data-full="old">old</span>ote</sup> b');
+  });
+
+  it('a deletion outside the nested range still shows once, after the token', () => {
+    // between \textbf and its argument
+    expect(w.renderInline('\\textbf{x}', null,
+      {adds: [], dels: [{s: 7, text: 'old '}]})).toBe(
+      '<strong>x</strong><span class="git-del" data-full="old">old</span>');
+    // right after the closing brace
+    expect(w.renderInline('{\\emph{x}} rest', null,
+      {adds: [], dels: [{s: 9, text: 'old '}]})).toBe(
+      '<em>x</em><span class="git-del" data-full="old">old</span> rest');
+  });
 });
 
 describe('brace group readers', () => {
