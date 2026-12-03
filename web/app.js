@@ -898,6 +898,13 @@ function renderInline(src, marks, git, st) {
       else { out += '–'; i += 2; }
     } else if (c === '\n' || c === '~') {
       out += ' '; i++;
+    } else if (_ceMode && c === '\r') {
+      // the \r of a \r\n pair lets its \n render the space (the pair is
+      // one display unit); a lone \r displays as a space on its own. A
+      // raw \r in the span's html would come back as \n through the
+      // parser and make every span of a CRLF file read back as edited
+      if (src[i + 1] !== '\n') out += ' ';
+      i++;
     } else if (c === '&') {
       out += '<span class="chip">&amp;</span>'; i++;
     } else {
@@ -2800,8 +2807,14 @@ function attachRawAC(seg) {
 }
 
 function srcToText(s) {
-  // how a 1:1 source slice appears as DOM text (esc + space transforms)
-  return esc(s).replace(/\n/g, ' ').replace(/~/g, ' ');
+  // how a source slice appears as DOM text (esc + space transforms). A
+  // \r\n pair displays as ONE space — like \n — so the display can map
+  // back onto the slice as atomic units, and so a span's text (built
+  // through the HTML parser, which turns \r into \n) compares equal to
+  // its own slice: untouched spans of a CRLF file read back as unedited
+  // and keep their exact bytes (register #18)
+  return esc(s.replace(/\r\n?/g, '\n'))
+    .replace(/\n/g, ' ').replace(/~/g, ' ');
 }
 
 // split the source into display groups: plain runs (text == source), dash
@@ -2832,10 +2845,13 @@ function ceDisplayGroups(src) {
       let s0 = t.s0, html = t.html;
       const lead = g ? /[\s~]+$/.exec(src.slice(g.s0, g.s1)) : null;
       if (lead) {
+        const leadHtml = lead[0].replace(/\r\n?|\n|~/g, ' ');
         s0 -= lead[0].length;
-        html = lead[0].replace(/[\n~]/g, ' ') + html;
+        html = leadHtml + html;
         g.s1 = s0;
-        g.html = g.html.slice(0, -lead[0].length);
+        // the html shrinks by the lead's DISPLAY length (\r\n renders as
+        // one space), not by its source length
+        g.html = g.html.slice(0, -leadHtml.length);
         if (g.s0 === g.s1) g = null;
       }
       flush();
@@ -2891,14 +2907,92 @@ function dashSpanText(s) {
   return srcToText(s).replace(/---/g, '—').replace(/--/g, '–');
 }
 
+// read-back for a plain/dash span the user edited: the slice's display
+// maps back onto the slice as atomic units (\r\n is one display space, a
+// dash run one typographic char), and the typed text is diffed against
+// what the span showed before — equal display chars emit their source
+// bytes, insertions emit the typed text, deleted display chars drop their
+// source units. Line endings and ties therefore survive an edit in their
+// span (register #18), a deleted break removes the whole pair, and a break
+// typed right where a break's display space sits collapses into the
+// source's own unit instead of doubling it.
+function ceUnmapText(slice, text, disp) {
+  if (!text) return '';               // the span's content was wiped
+  // mapL[d] = [source start, source run] of the slice's display char d
+  const mapL = [];
+  for (let k = 0; k < slice.length; ) {
+    let run = 1;
+    if (slice[k] === '\r' && slice[k + 1] === '\n') run = 2;
+    else if (slice[k] === '-' && slice[k + 1] === '-') {
+      run = slice[k + 2] === '-' ? 3 : 2;
+    }
+    mapL.push([k, run]);
+    k += run;
+  }
+  // greedy common prefix/suffix: the edit itself is small, so the diff
+  // runs only on the middle; beyond a sane middle size fall back to the
+  // typed text verbatim (what the read-back did before the mapping)
+  let p = 0;
+  const lim = Math.min(text.length, disp.length);
+  while (p < lim && text[p] === disp[p]) p++;
+  let s = 0;
+  while (s < lim - p &&
+         text[text.length - 1 - s] === disp[disp.length - 1 - s]) s++;
+  const eMid = disp.slice(p, disp.length - s);
+  const tMid = text.slice(p, text.length - s);
+  if (eMid.length * tMid.length > 250000) return text;
+  const m = eMid.length, n = tMid.length;
+  const lc = new Uint32Array((m + 1) * (n + 1));
+  for (let a = m - 1; a >= 0; a--) {
+    for (let b = n - 1; b >= 0; b--) {
+      lc[a * (n + 1) + b] = eMid[a] === tMid[b]
+        ? lc[(a + 1) * (n + 1) + b + 1] + 1
+        : Math.max(lc[(a + 1) * (n + 1) + b], lc[a * (n + 1) + b + 1]);
+    }
+  }
+  const ops = [];
+  for (let a = 0, b = 0; a < m || b < n; ) {
+    if (a < m && b < n && eMid[a] === tMid[b]) { ops.push(['eq', a++]); b++; }
+    else if (b >= n || (a < m &&
+              lc[(a + 1) * (n + 1) + b] >= lc[a * (n + 1) + b + 1])) {
+      ops.push(['del', a++]);
+    } else ops.push(['ins', b++]);
+  }
+  const preSrc = p ? mapL[p - 1][0] + mapL[p - 1][1] : 0;
+  const sufD = disp.length - s;
+  let sufSrc = sufD < mapL.length ? mapL[sufD][0] : slice.length;
+  let out = slice.slice(0, preSrc);
+  let pending = '';
+  for (const op of ops) {
+    if (op[0] === 'ins') { pending += tMid[op[1]]; continue; }
+    if (op[0] === 'del') continue;
+    const [st, run] = mapL[p + op[1]];
+    if ((pending.endsWith('\r') || pending.endsWith('\n')) &&
+        (slice[st] === '\r' || slice[st] === '\n')) {
+      // a break typed right where a break's display space sits would
+      // double it — the typed break replaces the source's own unit
+      continue;
+    }
+    out += pending + slice.slice(st, st + run);
+    pending = '';
+  }
+  if (/[\r\n]/.test(pending) && sufSrc < slice.length &&
+      (slice[sufSrc] === '\r' || slice[sufSrc] === '\n')) {
+    sufSrc += slice[sufSrc] === '\r' && slice[sufSrc + 1] === '\n' ? 2 : 1;
+  }
+  out += pending + slice.slice(sufSrc);
+  return out;
+}
+
 // rebuild the source from the edited DOM: atomic spans carry their exact
-// slice; plain/raw spans map text 1:1 (esc is per-char; whitespace runs
-// become plain spaces only in spans the user actually edited); a dash span
-// turns its typographic dashes back into hyphens. The walk must follow the
-// ce's child nodes IN ORDER and take bare text nodes literally: after
-// select-all + type the browser REPLACES the spans with one plain text
-// node, and a spans-only read returned '' — the typed text was silently
-// dropped and an empty source committed.
+// slice; raw spans are the literal source text; an untouched plain span
+// compares equal to its source's display form and reads back as that
+// exact slice, an edited one maps its text back onto the slice
+// (ceUnmapText — line endings, ties and dashes survive the edit). The walk
+// must follow the ce's child nodes IN ORDER and take bare text nodes
+// literally: after select-all + type the browser REPLACES the spans with
+// one plain text node, and a spans-only read returned '' — the typed text
+// was silently dropped and an empty source committed.
 function ceSourceFromDom(ref) {
   let src = '';
   const walk = node => {
@@ -2908,15 +3002,10 @@ function ceSourceFromDom(ref) {
       if (n.dataset && n.dataset.s0 !== undefined) {
         const text = n.textContent;
         if (n.dataset.kind === 'atomic') { src += n.dataset.src; continue; }
-        if (n.dataset.dash) {
-          const slice = n.dataset.src;
-          // edited: whatever was typed before or after the dash inside
-          // this span — the dashes themselves are the source's hyphens
-          src += text === dashSpanText(slice) ? slice
-            : text.replace(/—/g, '---').replace(/–/g, '--');
-          continue;
-        }
-        src += text === srcToText(n.dataset.src) ? n.dataset.src : text;
+        if (n.dataset.kind === 'raw') { src += text; continue; }
+        const slice = n.dataset.src;
+        const unedited = n.dataset.dash ? dashSpanText(slice) : srcToText(slice);
+        src += text === unedited ? slice : ceUnmapText(slice, text, unedited);
         continue;  // a span owns its text — never descend into it
       }
       walk(n);     // wrapper elements without their own source slice
@@ -3288,13 +3377,15 @@ function reallyOpenInlineEdit(b, ev, sourceOverride, caretOff, capEdit) {
           +rawEl.dataset.s0 + rawEl.textContent.length));
         return;
       }
-      // keep the content one flat text flow
+      // keep the content one flat text flow; the break follows the block's
+      // own line-ending convention so a CRLF file stays CRLF (register #18)
       e.preventDefault();
       const sel = getSelection();
       if (!sel.rangeCount) return;
       const r = sel.getRangeAt(0);
       r.deleteContents();
-      r.insertNode(document.createTextNode('\n'));
+      r.insertNode(document.createTextNode(
+        /\r\n/.test(state.inlineEdit.source) ? '\r\n' : '\n'));
       sel.collapseToEnd();
       ec.dispatchEvent(new Event('input', {bubbles: true}));
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -4348,19 +4439,23 @@ function attachAutoGrow(ta, capVh) {
 // soften lines longer than 120 chars: wrap at the last space before the
 // limit; lines without a space (URLs, long math) are left untouched, and
 // nothing is ever joined — comment lines are never broken (a bare \n would
-// end the comment)
+// end the comment). New breaks follow the source's own convention, so a
+// CRLF file stays CRLF (register #18).
 function reflowLongLines(src, limit = 120) {
+  const nl = src.includes('\r\n') ? '\r\n' : '\n';
   return src.split('\n').map(line => {
-    if (line.length <= limit || line.trimStart().startsWith('%')) return line;
+    const cr = line.endsWith('\r') ? '\r' : '';
+    const body = cr ? line.slice(0, -1) : line;
+    if (body.length <= limit || body.trimStart().startsWith('%')) return line;
     let out = '';
-    let rest = line;
+    let rest = body;
     while (rest.length > limit) {
       const cut = rest.lastIndexOf(' ', limit);
       if (cut <= 0) break; // no usable space — leave the rest as is
-      out += rest.slice(0, cut) + '\n';
+      out += rest.slice(0, cut) + nl;
       rest = rest.slice(cut + 1);
     }
-    return out + rest;
+    return out + rest + cr;
   }).join('\n');
 }
 

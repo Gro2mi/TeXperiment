@@ -406,17 +406,27 @@ surrounding code — entries move out when fixed:
     Chromium replaces a span-final space with U+00A0 when text is typed
     right before it (a first attempt without that rule saved
     `2025XY<NBSP> ---`). Pinned in `ce-source-from-dom.test.js`.
-18. Open (inline editor, CRLF files): a plain span's DOM text never
-    holds the source's `\r` (the HTML parser normalises CR to LF when
-    the span is built), so the read-back's "unedited span" test fails
-    for every span of a CRLF file. Typing one word in a CRLF paragraph
-    through the inline editor turns that paragraph's `\r\n` into `\n`
-    plus a space after each break (real browser: a 9-line file went
-    from 9 CRLF to 7 CRLF + 2 LF). Same root cause as #17 — displayed
-    text differs from the source. Fix options: compare against the
-    CR-normalised slice for unedited spans and restore the block's
-    line-ending convention on commit, or keep `\r` out of plain spans.
-    Not fixed; reproduces on `main`.
+18. **Fixed** (line-endings pass): a plain span's DOM text never holds
+    the source's `\r` (the HTML parser normalises CR to LF when the
+    span is built), and `srcToText` only mapped `\n` — so the read-back's
+    "unedited span" test failed for EVERY span of a CRLF file, and
+    typing one word turned that paragraph's `\r\n` into `\n` plus a
+    space after each break (red in a real browser: a 9-CRLF file came
+    back with lone LFs). The fix makes the display a faithful,
+    invertible image of the slice: `\r\n` displays as ONE space (an
+    atomic unit — a raw `\r` inside a span's html would come back as
+    `\n` through the parser), an edited span's text is mapped back onto
+    its slice through a small diff (`ceUnmapText`) so line endings,
+    ties and dashes survive the edit, a break typed right next to a
+    break's display space replaces it instead of doubling it, and typed
+    breaks follow the block's own convention (Enter and
+    `reflowLongLines`). Bonus: the same mapping stops flattening the
+    `\n`s of LF paragraphs on an edit. Caret placement inside a CRLF
+    paragraph can land one char per preceding break off (the display is
+    shorter than the source — same class as dash spans). Pinned in
+    `ce-source-from-dom.test.js`; byte-level browser check on a CRLF
+    file: open+Escape, typed word and typed Enter all leave the CRLF
+    intact.
 19. **Fixed** (title-page pass): the git-diff view showed a deleted word
     up to three times when it sat inside a brace group or a command
     argument — `{\textbf{Hello brave world}}` rendered the placeholder

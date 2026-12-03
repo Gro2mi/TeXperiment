@@ -155,3 +155,106 @@ describe('dash runs keep their source form through the editor', () => {
     expect(w.ceSourceFromDom(ref)).toBe('–Range 2016--2025.');
   });
 });
+
+// regression (register #18): the display pipeline left \r in a plain
+// span's text (srcToText only mapped \n), the HTML parser turned it into
+// \n, and the read-back's unedited test failed for EVERY span of a CRLF
+// file — opening a paragraph and typing one word saved \n plus a stray
+// space in place of the file's \r\n. These run the real editor path.
+describe('CRLF sources keep their line endings through the editor', () => {
+  const open = src => {
+    const ec = doc.createElement('div');
+    const ref = {ec, source: src};
+    w.ceRender(ref);
+    return ref;
+  };
+
+  it('an opened CRLF/mixed paragraph reads back byte-exact', () => {
+    for (const src of ['alpha\r\nbeta gamma.', 'one\r\ntwo\nthree\rfour.',
+        'end of line.\r\n-- and more']) {
+      expect(w.ceSourceFromDom(open(src)), JSON.stringify(src)).toBe(src);
+    }
+  });
+
+  it('CRLF breaks display as one space, the pair acting as one unit', () => {
+    const ref = open('alpha\r\nbeta.');
+    expect(ref.ec.textContent).toBe('alpha beta.');
+    const sp = ref.ec.querySelector('[data-s0]');
+    expect([sp.dataset.s0, sp.dataset.s1]).toEqual(['0', '12']);
+  });
+
+  it("editing a word keeps the paragraph's line endings", () => {
+    const ref = open('alpha\r\nbeta gamma.');
+    const sp = ref.ec.querySelector('[data-s0]');
+    sp.firstChild.nodeValue = 'alphx beta gamma.';      // one word typed into
+    expect(w.ceSourceFromDom(ref)).toBe('alphx\r\nbeta gamma.');
+  });
+
+  it('editing a word in an LF-wrapped paragraph keeps its break too', () => {
+    // before this fix the edited span's text was saved verbatim, so the
+    // break was flattened into the space it displayed as — same bug, LF
+    const ref = open('alpha\nbeta gamma.');
+    const sp = ref.ec.querySelector('[data-s0]');
+    sp.firstChild.nodeValue = 'alphx beta gamma.';
+    expect(w.ceSourceFromDom(ref)).toBe('alphx\nbeta gamma.');
+  });
+
+  it('a tie survives an edit in its span', () => {
+    const ref = open('a~b c.');
+    const sp = ref.ec.querySelector('[data-s0]');
+    sp.firstChild.nodeValue = 'ax b c.';               // typed x after a
+    expect(w.ceSourceFromDom(ref)).toBe('ax~b c.');
+  });
+
+  it('deleting the visible break space removes the whole break', () => {
+    // the collapsed pair looks like one space; deleting it is the user
+    // removing the line break — both source chars go
+    const ref = open('alpha\r\nbeta gamma.');
+    const sp = ref.ec.querySelector('[data-s0]');
+    sp.firstChild.nodeValue = 'alphabeta gamma.';
+    expect(w.ceSourceFromDom(ref)).toBe('alphabeta gamma.');
+  });
+
+  it('a break the user types inside a CRLF span keeps the CRLF bytes', () => {
+    // Enter inserts the block's own convention (a \r\n text node here);
+    // the typed break replaces the pair's unit instead of doubling it
+    const ref = open('alpha\r\nbeta gamma.');
+    const sp = ref.ec.querySelector('[data-s0]');
+    sp.firstChild.nodeValue = 'alpha\r\n  beta gamma.';
+    expect(w.ceSourceFromDom(ref)).toBe('alpha\r\n beta gamma.');
+  });
+
+  it('a raw fragment contributes its literal text, CR bytes included', () => {
+    const ec = doc.createElement('div');
+    ec.append(span('raw', '\\textbf{a\r\nb}', '\\textbf{a\r\nb}'));
+    expect(w.ceSourceFromDom({ec})).toBe('\\textbf{a\r\nb}');
+  });
+
+  it('editing around a dash that follows a CRLF break leaves both alone', () => {
+    const ref = open('end of line.\r\n-- and more');
+    const dashSpan = ref.ec.querySelector('[data-dash]');
+    expect(dashSpan.dataset.src).toBe('\r\n--');     // the break travels with it
+    const before = dashSpan.previousSibling;
+    before.firstChild.nodeValue += '!';
+    expect(w.ceSourceFromDom(ref)).toBe('end of line.!\r\n-- and more');
+  });
+});
+
+describe('reflowLongLines keeps the line-ending convention', () => {
+  const long = 'a '.repeat(70);                      // 140 chars, one line
+
+  it('new breaks in a CRLF source are CRLF', () => {
+    const wrapped = w.reflowLongLines(long + '\r\n' + 'tail.');
+    expect(wrapped).toBe(long.slice(0, 119) + '\r\n' + long.slice(120) + '\r\n' + 'tail.');
+  });
+
+  it('new breaks in an LF source stay LF', () => {
+    expect(w.reflowLongLines(long)).toBe(long.slice(0, 119) + '\n' + long.slice(120));
+    expect(w.reflowLongLines(long + '\n' + 'tail.')).not.toContain('\r');
+  });
+
+  it('comment lines are still never broken', () => {
+    const src = '% ' + long;
+    expect(w.reflowLongLines(src)).toBe(src);
+  });
+});
