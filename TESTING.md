@@ -445,3 +445,45 @@ surrounding code — entries move out when fixed:
     differential against the previous renderer (20,000 inputs, ~29,600
     deletions, five seeds) found every deletion exactly once and no
     other difference.
+20. **Fixed** (raw-column pass): the autocomplete smoke test (#14) flaked
+    for a reason the load-time chains were not part of. A raw segment's
+    mousedown handler puts the caret on the clicked line in the NEXT
+    frame; a keystroke that lands before that frame (11 ms after the
+    mousedown in a captured run) is split by the caret move — the first
+    character stayed where the click was, the rest went to the line
+    start. In a CRLF segment the moved caret landed between CR and LF,
+    and Chromium scattered the rest of the word and turned a `\r\n` into
+    `\n\n` in text that was then saved. The frame now leaves the caret
+    alone once the segment received input or left the DOM. Found on the
+    way — all pre-existing, fixed together because they share one cause,
+    `renderContent` capturing its keep-alives AFTER its wipe, when the
+    old segments were already gone and a removed focused element was no
+    longer the active element: (a) unsaved raw edits did not survive a
+    marks-only re-render (proof check, git marks, bibliography) — they
+    were rebuilt from the saved document; (b) a focused segment that was
+    not typed into yet lost the focus, and with it every keystroke typed
+    next; (c) the completion popup was orphaned by a re-render; (d) a
+    tracked segment was restored without `_expanded`, so the next
+    mousedown into it "expanded" it again and overwrote the typed text
+    with the block's original source; (e) an open inline editor was
+    ejected by the unguarded re-render paths (git-panel view toggles, the
+    proof-language select). The captures now run before the wipe and the
+    restores after the new tree is in the document. Pinned in
+    `raw-collapse.test.js` — its `activeElement` stand-in must respect
+    connectivity: the first one ignored it and passed against the bug —
+    and in seven smoke tests that force the re-render instead of racing
+    it. `enterSbsMode` had sampled `.sbsrow` before the first render and
+    toggled side-by-side off and back on (two re-renders, 3 s) in front
+    of the autocomplete test; that delay was masking how often the frame
+    race struck — with the helper corrected, the test failed 4 of 6 runs
+    before the fix and passes 5 of 5 after it.
+21. Open (raw column, CRLF files): `sepAfterBlock` rebuilds the
+    whitespace between two blocks as `'\n'.repeat(gap)` — the right
+    length, always LF. A save through the raw column therefore turns
+    every blank line between blocks of a CRLF file into LF-only bytes:
+    one character typed into a raw segment of the demo (CRLF) and saved
+    took `chapters/ch1.tex` from 55 CRLF / 0 LF to 25 CRLF / 28 LF.
+    Deterministic, no timing involved. The client cannot know the real
+    bytes — the document model carries block sources and offsets, not
+    the text between them — so the server has to send the separator per
+    block, with a byte-exact round-trip test. Not fixed.

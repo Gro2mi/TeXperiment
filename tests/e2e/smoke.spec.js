@@ -849,6 +849,186 @@ test('autocomplete suggests commands and accepts with Enter', async ({page}) => 
 });
 
 // =====================================================================
+// The raw column under background work (TESTING.md #14)
+//
+// Several background chains re-render the document — the proof check,
+// git marks, bibliography and graphics refreshes, watcher reloads and
+// the load-time chains — and every raw segment is rebuilt each time.
+// What the user has in the focused one must come back with it. The
+// re-render is forced here (a marks refresh, as applyGitDiffRerender
+// runs it) so the tests do not depend on timing.
+// =====================================================================
+
+async function openRawColumn(page) {
+  await stubProof(page);
+  await page.goto(srv.baseUrl);
+  await enterSbsMode(page);
+  await settleForEditing(page);
+}
+
+test('raw column: a keystroke before the caret frame is not split by it',
+  async ({page}) => {
+    await openRawColumn(page);
+    // the mousedown handler expands the segment and puts the caret on the
+    // clicked line in the NEXT frame. Captured in a real run: the first
+    // keystroke landed 11 ms after the mousedown — before that frame. The
+    // frame then moved the caret: "\" stayed where the click was, "se"
+    // went to the line start, and no completion popup appeared. The same
+    // sequence, forced: a keystroke, then the frame, then the next ones
+    const typed = await page.evaluate(async () => {
+      const seg = document.querySelector('.sbsfileseg[data-file="main.tex"]');
+      const rect = seg.getBoundingClientRect();
+      seg.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true,
+        clientX: rect.left + 30, clientY: rect.top + 40}));
+      seg.focus();
+      // the caret as the browser places it: where the click landed — the
+      // end of the \author line, not the start of a line
+      const off = seg.textContent.indexOf('Markus') + 6;
+      const r = document.createRange();
+      r.setStart(seg.firstChild, off);
+      r.collapse(true);
+      const s = getSelection();
+      s.removeAllRanges();
+      s.addRange(r);
+      document.execCommand('insertText', false, String.fromCharCode(92));
+      await new Promise(res => requestAnimationFrame(() => requestAnimationFrame(res)));
+      document.execCommand('insertText', false, 'se');
+      return seg.textContent.slice(off, off + 3);
+    });
+    expect(typed).toBe('\\se');
+    await expect(page.locator('.acpopup')).toBeVisible({timeout: 5000});
+    await page.keyboard.press('Escape');
+  });
+
+test('raw column: a re-render between click and first keystroke keeps the caret',
+  async ({page}) => {
+    await openRawColumn(page);
+    const seg = page.locator('.sbsfileseg[data-file="main.tex"]').first();
+    await seg.click();
+    // nothing is tracked before the first keystroke: the rebuilt segment
+    // used to come back without the focus, and every keystroke typed next
+    // went nowhere
+    await page.evaluate('rerenderContentPreservingScroll()');
+    await page.keyboard.type('\\se');
+    await expect(page.locator('.acpopup')).toBeVisible({timeout: 5000});
+    await expect(seg).toContainText('\\se');
+    await page.keyboard.press('Escape');
+  });
+
+test('raw column: an external change reloading the document keeps the caret',
+  async ({page}) => {
+    await openRawColumn(page);
+    const seg = page.locator('.sbsfileseg[data-file="main.tex"]').first();
+    await seg.click();
+    // another program writes a file: the watcher's reload rebuilds the
+    // whole document under the caret
+    const marker = 'external edit while the raw column is focused';
+    srv.writeProjectFile('chapters/ch1.tex',
+      srv.readProjectFile('chapters/ch1.tex') + '\n% ' + marker + '\n');
+    await page.locator('.block.b-comment', {hasText: marker})
+      .first().waitFor({state: 'attached', timeout: 10000});
+    await page.keyboard.type('\\se');
+    await expect(page.locator('.acpopup')).toBeVisible({timeout: 5000});
+    await expect(seg).toContainText('\\se');
+    await page.keyboard.press('Escape');
+  });
+
+test('raw column: clicking back into a re-rendered segment keeps the typed text',
+  async ({page}) => {
+    await openRawColumn(page);
+    const seg = page.locator('.sbsfileseg[data-file="chapters/ch1.tex"]').first();
+    await seg.click();
+    await page.keyboard.type('ONE ');
+    // a proof check or marks refresh lands while the file is being edited
+    await page.evaluate('rerenderContentPreservingScroll()');
+    // the unsaved text must come back: the keep used to be captured after
+    // the wipe, when the old segments were already gone
+    await expect(seg).toContainText('ONE ');
+    // and the segment must remember it was expanded: this click otherwise
+    // "expanded" it again — overwriting the typed text with the block's
+    // original source
+    await seg.click();
+    await page.keyboard.type('TWO ');
+    await page.keyboard.press('Control+Enter');
+    await expect.poll(() => srv.readProjectFile('chapters/ch1.tex'), {timeout: 10000})
+      .toContain('ONE ');
+    expect(srv.readProjectFile('chapters/ch1.tex')).toContain('TWO ');
+  });
+
+test('raw column: typing that starts right after the click lands as typed, in a CRLF file',
+  async ({page}) => {
+    await openRawColumn(page);
+    // the first multi-line CRLF paragraph there is. Which one it is depends
+    // on the tests before this one (they replace paragraphs), and the blank
+    // lines between blocks are LF in the raw column whatever the file has
+    // (TESTING.md #21) — only line breaks INSIDE a block carry the file's
+    // own bytes
+    const index = await page.evaluate(() =>
+      [...document.querySelectorAll('.sbsfileseg')].findIndex(el =>
+        el._realSrc.includes('\r\n') &&
+        !!el.closest('.sbsrow').querySelector('.block.b-paragraph')));
+    expect(index).toBeGreaterThanOrEqual(0);      // the demo is a CRLF project
+    const seg = page.locator('.sbsfileseg').nth(index);
+    const original = await seg.evaluate(el => el._realSrc);
+    await seg.click();
+    await page.keyboard.type('quite ');           // the caret frame is still pending
+    await page.waitForTimeout(200);               // let the frame fire
+    // the typed text is ONE piece, and nothing else in the segment changed
+    // — captured in a real run: the frame moved the caret after the first
+    // keystrokes, the word was split in three, and a \r\n became \n\n in
+    // text that was then saved
+    const text = await seg.textContent();
+    expect(text.split('quite ').length).toBe(2);
+    expect(text.replace('quite ', '')).toBe(original);
+    // cancelled on purpose — nothing is written, the bytes above are what
+    // the save would have sent
+    await page.keyboard.press('Escape');
+    await expect(seg).not.toContainText('quite ');
+  });
+
+test('inline editor: an open editor survives an unguarded re-render', async ({page}) => {
+  // git-panel view toggles and the proof-language select re-render through
+  // renderContentPreservingScroll, which has no editor deferral
+  await stubProof(page);
+  await page.goto(srv.baseUrl);
+  const doc = await currentDoc(srv);
+  // a paragraph that starts with plain text and that no other test rewrites
+  const para = doc.blocks.find(b => b.type === 'paragraph' &&
+    b.source.includes('live LaTeX editor'));
+  expect(para, 'target paragraph exists').toBeDefined();
+  const block = page.locator(`.block[data-id="${para.id}"]`);
+  await settleForEditing(page);
+  await block.dblclick();
+  const ce = block.locator('.inline-ce');
+  await ce.waitFor({state: 'visible'});
+  // the very start of the text: plain territory — a caret inside a raw
+  // command span takes the typing into the command's source instead
+  await ce.click({position: {x: 8, y: 12}});
+  await page.waitForTimeout(250);   // caret-tracker rebuild settles
+  await page.keyboard.type('XYZ ');
+  await page.evaluate('renderContentPreservingScroll()');
+  await expect(ce).toContainText('XYZ ');
+  await page.keyboard.type('ABC');                // typing continues in it
+  await expect(ce).toContainText('XYZ ABC');
+  await page.keyboard.press('Escape');
+});
+
+test('raw column: an open completion popup survives a re-render', async ({page}) => {
+  await openRawColumn(page);
+  const seg = page.locator('.sbsfileseg[data-file="main.tex"]').first();
+  await seg.click();
+  await page.keyboard.type('\\se');
+  const pop = page.locator('.acpopup');
+  await expect(pop).toBeVisible({timeout: 5000});
+  await page.evaluate('rerenderContentPreservingScroll()');
+  await expect(pop).toBeVisible({timeout: 5000});
+  await page.keyboard.press('Enter');
+  await expect(pop).toHaveCount(0, {timeout: 5000});
+  await expect(seg).toContainText('\\section{');
+  await page.keyboard.press('Escape');
+});
+
+// =====================================================================
 // Rendering checks
 // =====================================================================
 

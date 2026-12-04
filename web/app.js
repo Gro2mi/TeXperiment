@@ -2248,6 +2248,37 @@ function renderContent() {
   // keeps the loaded document, so pdf.js never reloads on a re-render
   const oldDoc = c.querySelector('.doc');
   const liveFigures = oldDoc ? harvestFigureMedia(oldDoc) : null;
+  // everything that must survive the rebuild is captured BEFORE the wipe.
+  // Once the old nodes are out of the document the segments are gone, and
+  // a removed focused element is no longer the active element — captured
+  // below it, these keeps always came back empty (TESTING.md #14)
+  // in sbs mode the tracked raw files' texts and caret move across the
+  // re-render (the segments themselves are rebuilt)
+  const rawKeep = state.sbs ? harvestRawKeep() : null;
+  // a focused raw segment is an open editor too: its caret (and an open
+  // completion popup) come back in the rebuilt segment — tracked or not;
+  // nothing is tracked before the first keystroke. A background re-render
+  // landing there used to drop the focus, and with it every keystroke
+  // typed next
+  const rawFocus = state.sbs ? rawFocusKeep() : null;
+  // an open inline editor must survive this re-render: capture its node
+  // and caret offset, reattach below (keeps the editor open across git
+  // refreshes and other re-renders — no more silent editor ejection)
+  let inlineKeepNode = null, inlineKeepCaret = null;
+  if (state.inlineEdit) {
+    const ref = state.inlineEdit;
+    const s = getSelection();
+    if (s.rangeCount && ref.ec.contains(s.anchorNode)) {
+      const w2 = document.createTreeWalker(ref.ec, NodeFilter.SHOW_TEXT);
+      let t2 = 0, found = false;
+      while (w2.nextNode()) {
+        const tn2 = w2.currentNode;
+        if (tn2 === s.anchorNode) { inlineKeepCaret = t2 + s.anchorOffset; found = true; break; }
+        t2 += tn2.nodeValue.length;
+      }
+      if (found) inlineKeepNode = ref.ec;
+    }
+  }
   c.innerHTML = '';
   if (!state.doc) {
     c.append(el('div', 'emptystate',
@@ -2277,27 +2308,6 @@ function renderContent() {
   const hiddenIds = computeCollapsedIds(blocks);
   // side-by-side: the sheet doubles in width — two document columns
   const docEl = el('div', 'doc' + (state.sbs ? ' sbs' : ''));
-  // in sbs mode the tracked raw files' texts and caret move across the
-  // re-render (the segments themselves are rebuilt)
-  const rawKeep = state.sbs ? harvestRawKeep() : null;
-  // an open inline editor must survive this re-render: capture its node
-  // and caret offset, reattach below (keeps the editor open across git
-  // refreshes and other re-renders — no more silent editor ejection)
-  let inlineKeepNode = null, inlineKeepCaret = null;
-  if (state.inlineEdit) {
-    const ref = state.inlineEdit;
-    const s = getSelection();
-    if (s.rangeCount && ref.ec.contains(s.anchorNode)) {
-      const w2 = document.createTreeWalker(ref.ec, NodeFilter.SHOW_TEXT);
-      let t2 = 0, found = false;
-      while (w2.nextNode()) {
-        const tn2 = w2.currentNode;
-        if (tn2 === s.anchorNode) { inlineKeepCaret = t2 + s.anchorOffset; found = true; break; }
-        t2 += tn2.nodeValue.length;
-      }
-      if (found) inlineKeepNode = ref.ec;
-    }
-  }
   // git ghost rows: blocks removed since HEAD (only with highlighting on)
   const ghosts = (state.gitHl && state.git && state.git.repo
     && state.gitDiff && state.gitDiff.ghosts) ? state.gitDiff.ghosts : [];
@@ -2347,6 +2357,13 @@ function renderContent() {
       if (!headingLabel && !state.sbs) docEl.append(insertLine(b, h || nextH));
     }
   }
+  for (const ge of (flushGhosts(null) || [])) docEl.append(ge);
+  if (pending.length) pending.forEach(g => docEl.append(ghostEl(g))); // anchors hidden
+  if (liveFigures && liveFigures.size) transplantFigureMedia(docEl, liveFigures);
+  c.append(docEl);
+  // the keeps go back once the new tree is in the document: a segment or
+  // an editor that is not in the document yet can take neither the caret
+  // nor the focus
   if (state.sbs && rawKeep && rawKeep.length) restoreRawKeep(rawKeep);
   // an open inline editor was moved back into place — restore its caret
   if (inlineKeepNode && state.inlineEdit && state.inlineEdit.ec === inlineKeepNode) {
@@ -2367,10 +2384,7 @@ function renderContent() {
       inlineKeepNode.focus();
     }
   }
-  for (const ge of (flushGhosts(null) || [])) docEl.append(ge);
-  if (pending.length) pending.forEach(g => docEl.append(ghostEl(g))); // anchors hidden
-  if (liveFigures && liveFigures.size) transplantFigureMedia(docEl, liveFigures);
-  c.append(docEl);
+  rawFocusRestore(rawFocus);
 }
 
 function insertLine(b, hidden = false) {
@@ -2491,6 +2505,10 @@ function rawFileOriginal(path) {
 
 function wireRawSeg(seg) {
   attachRawAC(seg);
+  // bumped on every input: the mousedown handler puts the caret on the
+  // clicked line in the next frame, which must not happen once typing
+  // started (see there)
+  seg._edits = 0;
   // a collapsed segment expands to its REAL source on mousedown — before
   // the browser places the caret, so edits always happen on the actual
   // file text. The caret lands on the clicked line (collapsed blank
@@ -2516,7 +2534,14 @@ function wireRawSeg(seg) {
     for (let r = 0; r < realLine; r++) off += realLines[r].length + 1;
     seg.textContent = seg._realSrc;
     seg._expanded = true;
+    const edits = seg._edits;
     requestAnimationFrame(() => {
+      // the frame can land after a keystroke (a slow machine, a long
+      // task): moving the caret then split what was typed — the first
+      // character stayed where the click was, the rest went to the line
+      // start. A re-render in between already rebuilt the segment
+      // (register #14)
+      if (seg._edits !== edits || !seg.isConnected) return;
       const tn = seg.firstChild;
       if (tn && tn.nodeType === 3) {
         const sel = getSelection();
@@ -2539,6 +2564,7 @@ function wireRawSeg(seg) {
     }
   });
   seg.addEventListener('input', () => {
+    seg._edits++;
     // start tracking this file's edits (original = last saved content)
     if (!state.sbsFiles.has(seg.dataset.file)) {
       state.sbsFiles.set(seg.dataset.file,
@@ -2643,7 +2669,12 @@ function harvestRawKeep() {
   for (const [path, ref] of state.sbsFiles) {
     const segs = segsOfFile(path);
     if (!segs.length) continue;
+    // the expanded flag travels with the texts: a restored segment that
+    // shows its real (edited) text must not be "expanded" again by the
+    // next mousedown — that overwrote the text with the block's original
+    // source (register #14)
     const texts = segs.map(s => s.textContent);
+    const expanded = segs.map(s => !!s._expanded);
     let caret = null;
     const s = getSelection();
     if (s.rangeCount && segs.some(sg => sg.contains(s.anchorNode))) {
@@ -2651,7 +2682,7 @@ function harvestRawKeep() {
       caret = {ix: segs.indexOf(seg),
                off: bcTextOffset(seg, s.anchorNode, s.anchorOffset)};
     }
-    keep.push({path, original: ref.original, texts, caret});
+    keep.push({path, original: ref.original, texts, expanded, caret});
   }
   return keep;
 }
@@ -2661,13 +2692,48 @@ function restoreRawKeep(keep) {
     const segs = segsOfFile(k.path);
     if (!segs.length) continue;
     state.sbsFiles.set(k.path, {original: k.original});
-    segs.forEach((sg, ix) => { if (k.texts[ix] !== undefined) sg.textContent = k.texts[ix]; });
+    segs.forEach((sg, ix) => {
+      if (k.texts[ix] === undefined) return;
+      sg.textContent = k.texts[ix];
+      sg._expanded = !!(k.expanded && k.expanded[ix]);
+    });
     if (k.caret && segs[k.caret.ix]) {
       const seg = segs[k.caret.ix];
       cePlaceTextOffset({ec: seg}, k.caret.off);
       seg.focus();
     }
   }
+}
+
+// what a re-render must put back for the focused raw segment: its block,
+// caret offset and expanded state, and whether its completion popup is
+// open (that popup is closed right here — the rebuilt one shows it again)
+function rawFocusKeep() {
+  const a = document.activeElement;
+  if (!a || !a.classList || !a.classList.contains('sbsfileseg')) return null;
+  const s = getSelection();
+  let off = null;
+  if (s.rangeCount && a.contains(s.anchorNode)) {
+    off = bcTextOffset(a, s.anchorNode, s.anchorOffset);
+  }
+  let acOpen = false;
+  for (const seg of _acPops.values()) if (seg === a) acOpen = true;
+  if (acOpen && a._acClose) a._acClose();
+  return {blockId: a.dataset.blockId, off, expanded: !!a._expanded, acOpen};
+}
+
+function rawFocusRestore(k) {
+  if (!k) return;
+  const seg = document.querySelector(
+    `.sbsfileseg[data-block-id="${CSS.escape(k.blockId)}"]`);
+  if (!seg) return;                 // the block is gone — nothing to keep
+  if (k.expanded && !seg._expanded) {
+    seg.textContent = seg._realSrc;
+    seg._expanded = true;
+  }
+  if (k.off !== null) cePlaceTextOffset({ec: seg}, k.off);
+  seg.focus();
+  if (k.acOpen && seg._acUpdate) seg._acUpdate();
 }
 
 /* ---- raw-side autocomplete (cite keys, ref targets, commands) over
@@ -2804,6 +2870,12 @@ function attachRawAC(seg) {
     }
   }, true);
   seg.addEventListener('blur', () => setTimeout(close, 150));
+  // every re-render rebuilds the segment: renderContent closes the popup
+  // of a focused segment before the rebuild and asks the new segment to
+  // show it again — an orphaned popup used to vanish until the next
+  // keystroke (register #14)
+  seg._acClose = close;
+  seg._acUpdate = update;
 }
 
 function srcToText(s) {
