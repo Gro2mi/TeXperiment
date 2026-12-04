@@ -64,13 +64,17 @@ async function settleForEditing(page) {
 // the sbs toggle must actually activate before the suite proceeds — on a
 // slow CI runner the first click can race the app's async init
 async function enterSbsMode(page) {
-  // already in side-by-side (the app defaults to it) — nothing to do
-  if (await page.locator('.sbsrow').count() > 0) return;
   // the toolbar listener exists from the start, but the initial render is
-  // async: wait for it so the click lands on a settled DOM
+  // async: wait for it so the decision below — and any click — sees a
+  // settled DOM. Sampled before it, the row count read 0 in side-by-side
+  // mode already: the toggle then switched it OFF, waited out its own
+  // 3 s timeout and switched it back on — two full re-renders and a 3 s
+  // delay in front of every test that called this
   await page.waitForFunction(
     () => document.querySelectorAll('#content .block').length > 10,
     null, {timeout: 15000});
+  // already in side-by-side (the app defaults to it) — nothing to do
+  if (await page.locator('.sbsrow').count() > 0) return;
   for (let i = 0; i < 3; i++) {
     await page.locator('#sbsbtn').click();
     try {
