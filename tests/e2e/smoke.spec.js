@@ -1489,6 +1489,44 @@ test('inline editor: a multi-line paste keeps its words apart', async ({page}) =
   });
 });
 
+test('moving a block keeps a CRLF chapter CRLF, and its tail', async ({page}) => {
+  // a paragraph's source ends in the \r whose \n starts its gap, an
+  // environment's gap holds the whole break (TESTING.md #21): swapped, the
+  // paragraph left a stray CR behind and got a lone LF (register #8). And
+  // the text after the file's last block was written a second time on
+  // every move: chapter one's trailing blank lines doubled with each click
+  const BS = String.fromCharCode(92);
+  const rel = 'chapters/ch1.tex';
+  await withCrlfChapterOne(async before => {
+    await stubProof(page);
+    await page.goto(srv.baseUrl);
+    await settleForEditing(page);
+    await exitSbsMode(page);
+    const doc = await currentDoc(srv);
+    const sent = doc.blocks.find(b => b.file === rel && b.type === 'paragraph' &&
+      b.source.includes('A short bulleted list'));
+    expect(sent, 'target paragraph exists').toBeDefined();
+    const block = page.locator(`.block[data-id="${sent.id}"]`);
+    const move = async title => {
+      await block.hover();   // reveal the hover toolbar
+      await Promise.all([
+        page.waitForResponse(r => r.url().includes('/move') &&
+          r.request().method() === 'POST'),
+        block.locator(`button[title="${title}"]`).click(),
+      ]);
+    };
+    await move('Move block down');
+    let disk = srv.readProjectFile(rel);
+    expect(disk.indexOf(BS + 'begin{itemize}'))
+      .toBeLessThan(disk.indexOf('A short bulleted list'));
+    expect(disk.length).toBe(before.length);
+    expect(allCrlf(disk)).toBe(true);
+
+    await move('Move block up');
+    expect(srv.readProjectFile(rel)).toBe(before);
+  });
+});
+
 test('inline editor: an open editor survives an unguarded re-render', async ({page}) => {
   // git-panel view toggles and the proof-language select re-render through
   // renderContentPreservingScroll, which has no editor deferral

@@ -219,7 +219,7 @@ real `python -m texperiment` server spawned on a free port with a throwaway
 git-initialized copy of `demo/` (repo-local identity — the isolated HOME
 has no gitconfig, so the app's own commits would fail without it) and an
 isolated HOME (the spawned app never touches the real `~/.texperiment`).
-50 tests in five groups:
+51 tests in five groups:
 
 **Core loop**: render + WS connect; raw-column edit → disk; git panel
 reports the change; undo byte-for-byte; the select-all regression
@@ -253,7 +253,7 @@ across reloads; git stage → unstage → commit cycle verified via
 hasText would also match `⇤ Unstage`); per-block stage ＋/－ toggling
 verified via `git diff --cached`; the diff modal opens and closes.
 
-**Line endings (register #25)**: the CRLF smoke tests rewrite a
+**Line endings (register #25, #8)**: the CRLF smoke tests rewrite a
 chapter to CRLF themselves (`withCrlfChapterOne`) and restore it — the
 demo is LF on the Linux runner — and compare the file on disk byte for
 byte with what was typed, in CRLF. Block ids follow the content: a test
@@ -331,12 +331,27 @@ surrounding code — entries move out when fixed:
 7. latin-1 fallback decode never fails, so mojibake is accepted silently
    (`resolver.py:19-24`); `Store` reuses the old file's encoding for new
    content (`server.py:143-144`).
-8. Found by the M1 goldens: on CRLF files, block/section moves can leave a
-   doubled lone `\r` at moved-chunk boundaries (observed `\r\r\n` after the
-   multi-block move in the golden sequence) — separator-slot mechanics pair
-   block sources that already end in `\r` with `\n`-led separators. The
-   golden pins current behavior; a fix should normalize separators and
-   update the goldens deliberately.
+8. **Fixed** (line-endings pass, found again by the #25 work): the M1
+   goldens showed a doubled lone `\r` at moved-chunk boundaries on CRLF
+   files (`\r\r\n` after the multi-block move). The move ops reorder
+   block sources inside the gaps between them, and a paragraph's source
+   ends in the `\r` of the break after it while an equation's gap holds
+   the whole break (TESTING.md #21): swapped, the paragraph brought its
+   `\r` into a gap that had its own and left a lone `\n` behind.
+   Measured on the demo: one move of the Euler paragraph below the
+   equation left a CRLF chapter with 2 lone LF and 1 stray CR. The same
+   rebuild wrote the text after the file's last block twice — the last
+   gap runs to the end of the file, and `trail` said the same again:
+   every move doubled that tail (chapter one's 16 trailing line breaks:
+   32, 64, 128), since the first working version; the goldens had the
+   doubled tails pinned — regenerated, they lose 16 and 3 trailing line
+   breaks and nothing else. Fix: `Store._reordered` builds the file once
+   from the gaps, and the `\r` stays with its gap. Pinned in
+   `test_store_ops.py` (ten tests: length and all three kinds of break
+   unchanged through block, multi-block and section moves in CRLF, LF
+   and mixed files, and the exact bytes of a paragraph/equation swap both
+   ways) and in the smoke test "moving a block keeps a CRLF chapter CRLF,
+   and its tail".
 9. **Fixed in M6**: graphic autocomplete `sub` for root-level files showed
    `'logo.sv'` instead of `'project root'` — `f.lastIndexOf('/')` is `-1`
    and `f.slice(0, -1)` chopped a character. Fixed in `acSuggestions`;

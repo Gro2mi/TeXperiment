@@ -410,15 +410,29 @@ class Store:
                 srcs = [x['source'] for x in same]
                 moved = srcs.pop(i)
                 srcs.insert(j, moved)
-            text, _ = self._read(b['file'])
-            lead = text[:same[0]['start']]
-            trail = text[same[-1]['end']:]
-            # separators belong to slots, not blocks — sources reorder inside them
-            seps = [text[same[k]['end']:
-                         (same[k + 1]['start'] if k + 1 < len(same) else len(text))]
-                    for k in range(len(same))]
-            nt = lead + ''.join(s + sep for s, sep in zip(srcs, seps)) + trail
-            self._write_and_rebuild(b['file'], nt, 'move block')
+            self._write_and_rebuild(b['file'], self._reordered(
+                b['file'], same, srcs), 'move block')
+
+    def _reordered(self, rel, same, srcs):
+        """The file's text with the sources of its blocks (`same`, in file
+        order) in the order `srcs`, each in the gap the block of that
+        position leaves behind. A gap runs from its block's end to the next
+        block's start, the last one to the end of the file — nothing is
+        appended behind it (the text after the last block used to be
+        written twice, doubling it with every move). A source that ends in
+        a lone \\r holds the first half of the break after it, whose \\n
+        starts the gap (TESTING.md #21): the \\r belongs to the gap, so that
+        a source placed before another gap neither splits a CRLF pair nor
+        completes one twice (TESTING.md #8)."""
+        text, _ = self._read(rel)
+        parts = [text[:same[0]['start']]]
+        for k, (b, src) in enumerate(zip(same, srcs)):
+            parts.append(src[:-1] if src.endswith('\r') else src)
+            # taken from the file, not from the model, like the gap itself
+            parts.append('\r' if text[b['end'] - 1] == '\r' else '')
+            end = same[k + 1]['start'] if k + 1 < len(same) else len(text)
+            parts.append(text[b['end']:end])
+        return ''.join(parts)
 
     def op_move_blocks(self, bids, after_id, before=False):
         """Move the given blocks (packed together, in their current
@@ -477,15 +491,8 @@ class Store:
                     gitops._norm_src(''.join(x['source'] for x in same)):
                 return  # nothing would change
 
-            text, _ = self._read(b0['file'])
-            lead = text[:same[0]['start']]
-            trail = text[same[-1]['end']:]
-            seps = [text[same[k]['end']:
-                         (same[k + 1]['start'] if k + 1 < len(same) else len(text))]
-                    for k in range(len(same))]
-            srcs = [x['source'] for x in new]
-            nt = lead + ''.join(s + sep for s, sep in zip(srcs, seps)) + trail
-            self._write_and_rebuild(b0['file'], nt, 'move blocks')
+            self._write_and_rebuild(b0['file'], self._reordered(
+                b0['file'], same, [x['source'] for x in new]), 'move blocks')
 
     def op_insert(self, after_id, source):
         with self.lock:

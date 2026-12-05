@@ -184,6 +184,150 @@ def test_moves_preserve_the_whole_id_set(demo_project):
     assert {x['id'] for x in store.doc['blocks']} == ids0
 
 
+# -- moves keep the file's bytes and line endings ---------------------------------------
+
+def breaks(data):
+    """(CRLF, lone LF, stray CR): the three kinds of break in a file's bytes."""
+    crlf = data.count(b'\r\n')
+    return crlf, data.count(b'\n') - crlf, data.count(b'\r') - crlf
+
+
+def assert_move_changed_the_order_only(store, rel, before, order):
+    """A move changes where the moved blocks' texts stand and nothing else:
+    the file keeps its length and its three kinds of break — so a file of
+    one convention stays of that convention — the blocks come in `order`,
+    and the model matches the file."""
+    after = read_bytes_of(store, rel)
+    assert len(after) == len(before)
+    assert breaks(after) == breaks(before)
+    same = [x for x in store.doc['blocks'] if x['file'] == rel]
+    assert [x['id'] for x in same] == order
+    assert_doc_consistent(store)
+
+
+@pytest.mark.parametrize('endings', ['crlf', 'lf', 'mixed'])
+def test_op_move_keeps_the_files_bytes_and_breaks(demo_project, endings):
+    """A move reorders the block sources inside the gaps between them
+    (TESTING.md #8). The gap after the last block runs to the end of the
+    file, and the text from there was appended a second time as well: every
+    move doubled what follows a file's last block — chapter one's trailing
+    blank lines went 16, 32, 64. And a paragraph's source ends in the \\r
+    whose \\n starts its gap (TESTING.md #21): moved into an equation's gap
+    (a whole break, no \\r) it left a stray CR there and a lone LF behind."""
+    set_line_endings(demo_project, endings)
+    store = Store(demo_project / 'main.tex')
+    rel = 'chapters/ch1.tex'
+    before = read_bytes_of(store, rel)
+    same = [x for x in store.doc['blocks'] if x['file'] == rel]
+    text, _ = read_text_preserve(demo_project / rel)
+    # the demo has text after its last block: the case the tail doubled in
+    assert len(text) - same[-1]['end'] > 10
+    if endings != 'mixed':
+        crlfs, lone_lfs, stray_crs = breaks(before)
+        assert stray_crs == 0 and (crlfs == 0 or lone_lfs == 0)   # one convention
+    para = find_block(store, 'The Euler identity', file=rel, type='paragraph')
+    order = [x['id'] for x in same]
+    i = order.index(para['id'])
+    order[i], order[i + 1] = order[i + 1], order[i]
+
+    store.op_move(para['id'], 'down')
+    assert_move_changed_the_order_only(store, rel, before, order)
+
+    store.op_undo()
+    assert read_bytes_of(store, rel) == before
+
+
+@pytest.mark.parametrize('endings', ['crlf', 'lf', 'mixed'])
+def test_op_move_blocks_keeps_the_files_bytes_and_breaks(demo_project, endings):
+    set_line_endings(demo_project, endings)
+    store = Store(demo_project / 'main.tex')
+    rel = 'chapters/ch1.tex'
+    before = read_bytes_of(store, rel)
+    same = [x for x in store.doc['blocks'] if x['file'] == rel]
+    para = find_block(store, 'The Euler identity', file=rel, type='paragraph')
+    # below the align environment: a paragraph's gap for an equation's
+    target = find_block(store, 'Align environments work too', file=rel,
+                        type='paragraph')
+    rest = [x['id'] for x in same if x['id'] != para['id']]
+    at = rest.index(target['id']) + 1
+    order = rest[:at] + [para['id']] + rest[at:]
+
+    store.op_move_blocks([para['id']], target['id'])
+    assert_move_changed_the_order_only(store, rel, before, order)
+
+    store.op_undo()
+    assert read_bytes_of(store, rel) == before
+
+
+@pytest.mark.parametrize('endings', ['crlf', 'lf', 'mixed'])
+def test_op_move_section_keeps_the_files_bytes_and_breaks(demo_project, endings):
+    """A section takes its whole chunk along; the chunks swap inside the
+    gaps."""
+    set_line_endings(demo_project, endings)
+    store = Store(demo_project / 'main.tex')
+    rel = 'chapters/ch1.tex'
+    before = read_bytes_of(store, rel)
+    same = [x for x in store.doc['blocks'] if x['file'] == rel]
+    sec = find_block(store, '\\subsection{A display formula}', file=rel,
+                     type='section')
+    i = next(k for k, x in enumerate(same) if x['id'] == sec['id'])
+    end = store._section_end(same, i)
+    # down past its following sibling, the last section of the chapter
+    order = [x['id'] for x in same[:i] + same[end:] + same[i:end]]
+
+    store.op_move(sec['id'], 'down')
+    assert_move_changed_the_order_only(store, rel, before, order)
+
+    store.op_undo()
+    assert read_bytes_of(store, rel) == before
+
+
+def test_op_move_keeps_crlf_pairs_together(tmp_path):
+    """A paragraph's source ends in the \\r of the break after it, whose
+    \\n starts the gap (TESTING.md #21); an equation's source ends at its
+    \\end line and its gap holds the whole break. Sources changing places
+    must leave the \\r with the gap: with the paragraph's it went along, the
+    equation got a lone LF and the paragraph a stray CR (TESTING.md #8)."""
+    crlf, bs = '\r\n', chr(92)
+    p = tmp_path / 'main.tex'
+    p.write_bytes(''.join([
+        bs + 'chapter{One}', crlf, crlf,
+        'One line.', crlf,
+        bs + 'begin{equation}', crlf, '  x = 1', crlf, bs + 'end{equation}',
+        crlf, crlf,
+        'Two lines:', crlf, 'second.', crlf, crlf, crlf, crlf,
+    ]).encode())
+    store = Store(p)
+    before = read_bytes_of(store, 'main.tex')
+    para = find_block(store, 'One line.')
+
+    store.op_move(para['id'], 'down')
+    assert read_bytes_of(store, 'main.tex') == ''.join([
+        bs + 'chapter{One}', crlf, crlf,
+        bs + 'begin{equation}', crlf, '  x = 1', crlf, bs + 'end{equation}',
+        crlf,
+        'One line.', crlf, crlf,
+        'Two lines:', crlf, 'second.', crlf, crlf, crlf, crlf,
+    ]).encode()
+    assert_doc_consistent(store)
+
+    store.op_undo()
+    assert read_bytes_of(store, 'main.tex') == before
+    # the other way round: the equation moves into the paragraph's gap and
+    # takes its \\r — the same text as after the first move
+    eq = find_block(store, bs + 'begin{equation}')
+    store.op_move(eq['id'], 'up')
+    assert read_bytes_of(store, 'main.tex') == ''.join([
+        bs + 'chapter{One}', crlf, crlf,
+        bs + 'begin{equation}', crlf, '  x = 1', crlf, bs + 'end{equation}',
+        crlf,
+        'One line.', crlf, crlf,
+        'Two lines:', crlf, 'second.', crlf, crlf, crlf, crlf,
+    ]).encode()
+    store.op_undo()
+    assert read_bytes_of(store, 'main.tex') == before
+
+
 # -- individual ops ---------------------------------------------------------------------
 
 def test_op_save_changes_disk_bytes(demo_project):
