@@ -1,4 +1,10 @@
 fastapi>=0.110
+# fastapi imports opentelemetry's legacy opentelemetry._logs module. 1.46.0
+# deprecated it (a DeprecationWarning on import, an error under pytest) and
+# made get_logger keyword-only, which failed every request until 1.46.1.
+# Keep the last line without the warning; lift once fastapi stops importing
+# that module.
+opentelemetry-api<1.46
 uvicorn[standard]>=0.29
 watchdog>=4.0
 language-tool-python>=3.4

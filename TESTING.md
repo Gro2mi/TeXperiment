@@ -200,9 +200,13 @@ The Python suite runs with `filterwarnings = ["error"]`
 (`pyproject.toml`): any new warning fails the run. Fix the cause; for a
 third-party warning we genuinely cannot fix, add a narrowly-scoped
 ignore with a comment. To date none are ignored — the `on_event`
-deprecation was fixed by moving `create_app` to a lifespan handler, and
-the starlette TestClient warning by installing `httpx2`
-(requirements-dev.txt).
+deprecation was fixed by moving `create_app` to a lifespan handler, the
+starlette TestClient warning by installing `httpx2`
+(requirements-dev.txt), and the `opentelemetry._logs` import
+deprecation (raised by fastapi's own import since `opentelemetry-api`
+1.46) by holding `opentelemetry-api<1.46` (requirements.txt; a filter
+would have hidden the import while 1.46.0 still failed every request —
+register #26).
 
 ## M5 — E2E smoke (done)
 
@@ -583,3 +587,38 @@ surrounding code — entries move out when fixed:
     block's own convention since #18). A typed break in a CRLF file
     therefore leaves a mixed file; everything else in the file is
     preserved since #21. Not fixed.
+26. **Fixed** (CI run #24 on `e34a44c`, 2026-12-04): three of the four
+    jobs failed on a dependency released that day, without a change in
+    this repository. CI installs `requirements.txt` unpinned on every
+    run while a development machine keeps its older site-packages, so
+    the same commits were green locally (fastapi 0.162.0,
+    `opentelemetry-api` 1.45.2). fastapi (through 0.165.1) imports the
+    legacy module `opentelemetry._logs`; `opentelemetry-api` 1.46.0
+    (17:20 UTC) deprecated it and made `get_logger`'s parameters
+    keyword-only. The import raised a `DeprecationWarning` — an error
+    under the warnings policy, so `python -m pytest` stopped at
+    collection with four errors (`test_api`, `test_gitops_repo`,
+    `test_store_ops`, `test_regressions`: the modules that import
+    `texperiment.server`) — and every request through the app raised
+    `TypeError: get_logger() takes 1 positional argument but 3
+    positional arguments ... were given`, so the e2e job's server never
+    came up (1 failed, 38 did not run). 1.46.1 (21:25 UTC) made the
+    parameters positional again; the warning stayed. Fix:
+    `opentelemetry-api<1.46` in `requirements.txt` — the last line
+    without the warning — with a comment naming the condition for
+    lifting it (fastapi no longer importing that module). A warnings
+    filter was the wrong tool: it hides the import and leaves 1.46.0
+    failing every request. Verified in fresh Python 3.12 environments.
+    Old requirements, CI's install command: the four collection errors
+    on Windows (232 pass with the warning ignored); on Linux the same
+    four with the 1.46.0 wheel placed ahead of the installed copy; with
+    1.46.0 a single in-process request reproduces the e2e log's
+    traceback. With the bound: 1.45.3 with fastapi 0.165.1 — 232 passed
+    on Windows, 231 passed and 1 skipped (`latexmk` not installed) on
+    Linux (standalone CPython 3.12.11 under WSL, LF checkout), ruff
+    clean on both, e2e 41 of 41 with the server started from that
+    environment. The `web` job was not affected. Not verified here: the
+    Linux e2e job (no Node in the WSL distro). The release workflow
+    (`.github/workflows/build.yml`) installs the same unpinned files on
+    a fresh runner; no build ran in the window (its last runs are the
+    `v0.2.0` builds of 2026-11-20).
