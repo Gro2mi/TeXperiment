@@ -1568,6 +1568,45 @@ test('moving a block keeps a CRLF chapter CRLF, and its tail', async ({page}) =>
   });
 });
 
+test('raw column: lines a drop leaves as <div>s survive the commit, in a CRLF file',
+  async ({page}) => {
+    // register #29: what a drop or dictation leaves behind are the editing
+    // command's block elements, whose boundaries textContent drops — the
+    // lines came back joined on disk
+    const rel = 'chapters/ch1.tex';
+    await withCrlfChapterOne(async before => {
+      await openRawColumn(page);
+      const sel = `.sbsfileseg[data-file="${rel}"]`;
+      await page.locator(sel).first().click();
+      await caretFrameDone(page);
+      const pre = await currentDoc(srv);
+      const first = pre.blocks.find(b => b.file === rel);
+      const rest = before.slice(first.source.length + first.sep.length);
+      await page.evaluate(f => {
+        const seg = document.querySelector(`.sbsfileseg[data-file="${f}"]`);
+        seg.textContent = '';
+        for (const t of ['dropped one', 'dropped two']) {
+          const d = document.createElement('div');
+          d.textContent = t;
+          seg.append(d);
+        }
+        seg.dispatchEvent(new Event('input', {bubbles: true}));
+      }, rel);
+      // flattened at once, in the segment's convention
+      await expect.poll(() => page.evaluate(f =>
+        document.querySelector(`.sbsfileseg[data-file="${f}"]`).textContent, rel))
+        .toBe('dropped one' + CRLF + 'dropped two');
+      await Promise.all([
+        page.waitForResponse(r => r.url().includes('/file') &&
+          r.request().method() === 'PUT'),
+        page.keyboard.press('Control+Enter'),
+      ]);
+      const disk = srv.readProjectFile(rel);
+      expect(disk).toBe('dropped one' + CRLF + 'dropped two' + rest);
+      expect(allCrlf(disk)).toBe(true);
+    });
+  });
+
 test('inline editor: an open editor survives an unguarded re-render', async ({page}) => {
   // git-panel view toggles and the proof-language select re-render through
   // renderContentPreservingScroll, which has no editor deferral

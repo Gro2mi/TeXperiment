@@ -681,4 +681,48 @@ describe('the raw column', () => {
     expect(seg.textContent).toBe('pasted' + seg._realSrc);
     state.sbsFiles.delete('ch.tex');
   });
+
+  it('lines a drop or dictation leaves as <div>s become the file\'s breaks', () => {
+    // what an insertion by another way leaves behind: the editing command's
+    // block elements, whose boundaries textContent drops — the lines came
+    // back joined (register #29). The input event flattens them
+    state.doc = DOC;
+    const seg = segment(DOC.blocks[0], true);
+    seg.textContent = '';
+    for (const t of ['dropped one', 'dropped two']) {
+      const d = doc.createElement('div');
+      d.textContent = t;
+      seg.append(d);
+    }
+    seg.dispatchEvent(new w.Event('input', {bubbles: true}));
+    expect(seg.textContent).toBe('dropped one' + CRLF + 'dropped two');
+    state.sbsFiles.delete('ch.tex');
+  });
+
+  it('an empty line between the <div>s keeps its break (the placeholder <br>)', () => {
+    state.doc = DOC;
+    const seg = segment(DOC.blocks[0], true);
+    seg.textContent = '';
+    for (const kids of [['first'], ['BR'], ['last']]) {
+      const d = doc.createElement('div');
+      if (kids[0] === 'BR') d.append(doc.createElement('br'));
+      else d.textContent = kids[0];
+      seg.append(d);
+    }
+    seg.dispatchEvent(new w.Event('input', {bubbles: true}));
+    expect(seg.textContent).toBe('first' + CRLF + CRLF + 'last');
+    state.sbsFiles.delete('ch.tex');
+  });
+
+  it('a <br> between plain text becomes a break too', () => {
+    state.doc = DOC;
+    const seg = segment(DOC.blocks[0], true);
+    seg.textContent = '';
+    seg.append('one');
+    seg.append(doc.createElement('br'));
+    seg.append('two');
+    seg.dispatchEvent(new w.Event('input', {bubbles: true}));
+    expect(seg.textContent).toBe('one' + CRLF + 'two');
+    state.sbsFiles.delete('ch.tex');
+  });
 });

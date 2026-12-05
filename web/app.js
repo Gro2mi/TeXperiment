@@ -2712,6 +2712,7 @@ function wireRawSeg(seg) {
   });
   seg.addEventListener('input', () => {
     seg._edits++;
+    flattenSegDom(seg);
     // start tracking this file's edits (original = last saved content)
     if (!state.sbsFiles.has(seg.dataset.file)) {
       state.sbsFiles.set(seg.dataset.file,
@@ -2781,6 +2782,45 @@ function wireRawSeg(seg) {
     s.collapseToEnd();
     seg.dispatchEvent(new Event('input', {bubbles: true}));
   });
+}
+
+// A drop, dictation or an editing command can leave block elements (<div>,
+// <p>) or <br>s in the segment; their boundaries are line breaks, and the
+// segment's textContent drops every one of them — the lines came back
+// joined on disk (register #29). The first input event flattens the
+// segment to plain text: the boundaries become breaks in the segment's
+// convention, the lines keep their bytes.
+function flattenSegDom(seg) {
+  if (!seg.querySelector('div, p, br')) return;    // plain text: nothing to do
+  const eol = rawSegEol(seg);
+  // one line's text: a <br> inside is a break, except in an otherwise
+  // empty line, where the browser puts one to keep the line renderable
+  const lineText = lineEl => [...lineEl.childNodes].map(n => {
+    if (n.nodeType === 3) return n.nodeValue;
+    if (n.nodeType !== 1) return '';
+    if (n.tagName === 'BR') return lineEl.textContent ? eol : '';
+    if (n.tagName === 'DIV' || n.tagName === 'P') {
+      const inner = lineText(n);
+      return inner ? eol + inner : '';
+    }
+    return lineText(n);
+  }).join('');
+  let out = '';
+  for (const n of seg.childNodes) {
+    if (n.nodeType === 3) { out += n.nodeValue; continue; }
+    if (n.nodeType !== 1) continue;
+    if (n.tagName === 'BR') {
+      if (out) out += eol;          // a bare <br> between lines
+      continue;
+    }
+    if (n.tagName === 'DIV' || n.tagName === 'P') {
+      if (out) out += eol;            // every block starts its own line —
+      out += lineText(n);             // an empty one is a blank line
+      continue;
+    }
+    out += lineText(n);             // inline markup: its text
+  }
+  seg.textContent = out;
 }
 
 // the convention a raw segment writes breaks in: its own (the real source,

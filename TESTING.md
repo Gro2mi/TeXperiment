@@ -745,9 +745,16 @@ surrounding code — entries move out when fixed:
     is saved as the field serializes it) and in the smoke test "an
     untouched equation editor writes nothing" — red on the old code, in
     a real browser, with MathLive's own field.
-29. Open (raw column): text that enters a raw segment by a way other than
+29. **Fixed**: text that entered a raw segment by a way other than
     typing, paste or a completion — a drop, dictation, an editing command
-    with several lines — can still create `<div>`s whose breaks
-    `textContent` drops (probe evidence only, nothing reproduced in the
-    app). Enter, multi-line paste and completions no longer go through
-    the editing command (#25).
+    with several lines — left the editing command's block elements in the
+    segment, whose boundaries `textContent` drops: the lines came back
+    joined on disk. The segment's first input event now flattens it to
+    plain text (`flattenSegDom`): every block boundary becomes a break in
+    the segment's convention, a lone `<br>` between lines becomes one
+    too, and the placeholder `<br>` of an empty line stays empty. Enter,
+    multi-line paste and completions no longer go through the editing
+    command at all (#25). Pinned in `tests/web/line-endings.test.js`
+    (three tests) and in the smoke test "raw column: lines a drop leaves
+    as `<div>`s survive the commit, in a CRLF file" — red on the old
+    code.
