@@ -949,6 +949,19 @@ function mathInner(b) {
   return m ? m[2].trim() : b.source;
 }
 
+// the body an editor shows for a math block: like mathInner, but only the
+// line breaks at its edges go — the indentation of its lines stays, the
+// file's bytes come back for an untouched save (register #28)
+function mathBodyForEdit(b) {
+  const edge = s => s.replace(/^[\r\n]+/, '').replace(/[\r\n]+$/, '');
+  const wrap = (b.meta && b.meta.wrap) || 'dollars';
+  if (wrap === 'dollars' || wrap === 'brackets') {
+    return edge(b.source.slice(2, b.source.length - 2));
+  }
+  const m = MATH_WRAP_ENV_RE.exec(b.source);
+  return m ? edge(m[2]) : b.source;
+}
+
 function mathWrap(wrap, latex) {
   if (wrap === 'dollars') return `$$\n${latex}\n$$`;
   if (wrap === 'brackets') return `\\[\n${latex}\n\\]`;
@@ -2541,8 +2554,12 @@ function blockToTa(source) {
 }
 
 // `src` is what an editor built for a block whose source was `original`:
-// textareas, the equation and table editors all build it with LF breaks
+// textareas, the equation and table editors all build it with LF breaks.
+// A source handed back verbatim (the untouched math editor returns the
+// block's own) passes through untouched — the alignment would turn the
+// block-final lone \r into a phantom line
 function taToBlock(src, original, eol) {
+  if (src === original) return original;
   const cr = original.endsWith('\r') ? '\r' : '';
   return withOriginalEol(src, cr ? original.slice(0, -1) : original, eol) + cr;
 }
@@ -5202,12 +5219,14 @@ function buildEditor(b, kind, freshOpts) {
 
 function buildMathEditor(b, ed, bar, commit, cancel) {
   const wrap = (b.meta && b.meta.wrap) || 'dollars';
-  const inner = mathInner(b);
+  const inner = mathBodyForEdit(b);
   const labels = [];
+  // only the end is cleaned (where trailing labels lived) — the body's
+  // leading indentation stays (register #28)
   const innerNoLabels = inner.replace(/\\label\{([^}]*)\}/g, (_, l) => {
     labels.push(l);
     return '';
-  }).trim();
+  }).replace(/\s+$/, '');
 
   const hasMathLive = typeof customElements !== 'undefined' &&
     customElements.get('math-field');
@@ -5219,10 +5238,12 @@ function buildMathEditor(b, ed, bar, commit, cancel) {
   const visual = el('div');
   const srcWrap = el('div');
   let mf = null;
+  let mfInit = null;
 
   if (hasMathLive) {
     mf = document.createElement('math-field');
     mf.value = innerNoLabels;
+    mfInit = mf.value;
     visual.append(mf);
   }
 
@@ -5242,7 +5263,9 @@ function buildMathEditor(b, ed, bar, commit, cancel) {
 
   toggle.onclick = () => {
     if (mode === 'visual') {
-      ta.value = mf.value;
+      // untouched: the edit body with its indentation, not what MathLive
+      // made of it (register #28)
+      ta.value = mf.value === mfInit ? innerNoLabels : mf.value;
       mode = 'source';
       srcWrap.classList.remove('hidden');
       visual.classList.add('hidden');
@@ -5251,6 +5274,7 @@ function buildMathEditor(b, ed, bar, commit, cancel) {
       ta.focus();
     } else {
       mf.value = ta.value;
+      mfInit = mf.value;          // what the user typed is the baseline now
       mode = 'visual';
       visual.classList.remove('hidden');
       srcWrap.classList.add('hidden');
@@ -5259,9 +5283,14 @@ function buildMathEditor(b, ed, bar, commit, cancel) {
   };
 
   ed.getValue = () => {
-    const body = (mode === 'visual' ? mf.value : ta.value).trim();
+    // an untouched visual editor commits the block's own source: what
+    // MathLive serializes would rewrite it, the body's indentation gone
+    // (register #28)
+    if (mode === 'visual' && mf.value === mfInit) return b.source;
+    const body = (mode === 'visual' ? mf.value : ta.value)
+      .replace(/^[\r\n]+/, '').replace(/[\r\n]+$/, '');
     const labelStr = labels.map(l => `\\label{${l}}`).join(' ');
-    return mathWrap(wrap, (body + (labelStr ? '\n' + labelStr : '')).trim());
+    return mathWrap(wrap, body + (labelStr ? '\n' + labelStr : ''));
   };
   ed.focus = () => (mode === 'visual' && mf) ? mf.focus() : ta.focus();
 

@@ -300,7 +300,32 @@ describe('every editor writes the file\'s line endings', () => {
       restore();
     });
 
-  it('the equation editor saves a CRLF equation with CRLF', async () => {
+  it('the equation editor saves a CRLF equation with CRLF, its indentation intact',
+    async () => {
+      const src = BS + 'begin{equation}' + CRLF + '  e^{i' + BS + 'pi} + 1 = 0' +
+        CRLF + BS + 'end{equation}' + '\r';
+      state.doc = {...DOC, blocks: [...DOC.blocks,
+        {id: 'm', file: 'ch.tex', type: 'math', source: src, sep: '\n',
+          meta: {wrap: 'env:equation'}}]};
+      state.project = 'p1';
+      w.applyDoc(state.doc);
+      const {sends, restore} = stubServer();
+      w.reallyOpenEditor(w.blockById('m'));
+      const editor = doc.querySelector('.block[data-id="m"] .editor');
+      // the visual editor opens first when MathLive is there — the source pane is what a test can type into
+      await button(editor, 'LaTeX source').onclick();
+      const ta = editor.querySelector('textarea');
+      // the body's indentation is what the file has, not something to drop
+      // (register #28)
+      expect(ta.value).toBe('  e^{i' + BS + 'pi} + 1 = 0');
+      ta.value += ' TYPED';
+      await editor.querySelector('.edbtn.primary').onclick();
+      expect(sends[0].body.source).toBe(BS + 'begin{equation}' + CRLF +
+        '  e^{i' + BS + 'pi} + 1 = 0 TYPED' + CRLF + BS + 'end{equation}' + '\r');
+      restore();
+    });
+
+  it('an untouched equation is not saved', async () => {
     const src = BS + 'begin{equation}' + CRLF + '  e^{i' + BS + 'pi} + 1 = 0' +
       CRLF + BS + 'end{equation}' + '\r';
     state.doc = {...DOC, blocks: [...DOC.blocks,
@@ -311,15 +336,54 @@ describe('every editor writes the file\'s line endings', () => {
     const {sends, restore} = stubServer();
     w.reallyOpenEditor(w.blockById('m'));
     const editor = doc.querySelector('.block[data-id="m"] .editor');
-    // the visual editor opens first when MathLive is there — the source pane is what a test can type into
     await button(editor, 'LaTeX source').onclick();
-    editor.querySelector('textarea').value += ' TYPED';
     await editor.querySelector('.edbtn.primary').onclick();
-    // (the editor trims the lines' indentation, as it always did)
-    expect(sends[0].body.source).toBe(BS + 'begin{equation}' + CRLF +
-      'e^{i' + BS + 'pi} + 1 = 0 TYPED' + CRLF + BS + 'end{equation}' + '\r');
+    expect(sends).toEqual([]);
+    expect(doc.querySelector('.block[data-id="m"] .editor')).toBe(null);
     restore();
   });
+
+  // the harness registers a math-field stub, so every editor here opens
+  // in MathLive's visual mode; its value is a plain property, which is all
+  // the untouched check needs (a real MathLive field serializes what it
+  // shows — the untouched check compares against what was set)
+  it('an untouched visual equation editor writes the block\'s own source',
+    async () => {
+      const src = BS + 'begin{equation}' + CRLF + '  e^{i' + BS + 'pi} + 1 = 0' +
+        CRLF + BS + 'end{equation}' + '\r';
+      state.doc = {...DOC, blocks: [...DOC.blocks,
+        {id: 'm', file: 'ch.tex', type: 'math', source: src, sep: '\n',
+          meta: {wrap: 'env:equation'}}]};
+      state.project = 'p1';
+      w.applyDoc(state.doc);
+      const {sends, restore} = stubServer();
+      w.reallyOpenEditor(w.blockById('m'));
+      const editor = doc.querySelector('.block[data-id="m"] .editor');
+      expect(editor.querySelector('math-field')).not.toBe(null);   // visual mode
+      await editor.querySelector('.edbtn.primary').onclick();
+      expect(sends).toEqual([]);
+      expect(doc.querySelector('.block[data-id="m"] .editor')).toBe(null);
+      restore();
+    });
+
+  it('a visual equation edited by hand is saved as MathLive serialized it',
+    async () => {
+      const src = BS + 'begin{equation}' + CRLF + '  e^{i' + BS + 'pi} + 1 = 0' +
+        CRLF + BS + 'end{equation}' + '\r';
+      state.doc = {...DOC, blocks: [...DOC.blocks,
+        {id: 'm', file: 'ch.tex', type: 'math', source: src, sep: '\n',
+          meta: {wrap: 'env:equation'}}]};
+      state.project = 'p1';
+      w.applyDoc(state.doc);
+      const {sends, restore} = stubServer();
+      w.reallyOpenEditor(w.blockById('m'));
+      const editor = doc.querySelector('.block[data-id="m"] .editor');
+      editor.querySelector('math-field').value = 'x + 1';
+      await editor.querySelector('.edbtn.primary').onclick();
+      expect(sends[0].body.source).toBe(BS + 'begin{equation}' + CRLF +
+        'x + 1' + CRLF + BS + 'end{equation}' + '\r');
+      restore();
+    });
 
   it('the table editor saves its grid with CRLF, the last line keeping its lone \\r',
     async () => {

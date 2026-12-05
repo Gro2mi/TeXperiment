@@ -729,13 +729,22 @@ surrounding code — entries move out when fixed:
     as it is: which bytes git would store for a file that is already
     mixed — the rule goes by each file's majority convention, which is
     what `git add` does for a consistent file.
-28. Open (equation editor): the body of an equation is trimmed and, after
-    a round trip through the visual editor, written back as MathLive
-    serializes it — the indentation of its lines is gone (`  e^{i\pi} + 1
-    = 0` becomes `e^{i\pi} + 1 = 0`), also when nothing was typed. Not a
-    line-ending matter (the breaks follow the file since #25); the smoke
-    test "the equation and table editors save CRLF blocks with CRLF"
-    states the current behaviour in its expectation.
+28. **Fixed**: the equation editor's body was trimmed (`mathInner`'s
+    `.trim()`), so every save wrote it back without the lines'
+    indentation — and an untouched save came back as MathLive serialized
+    the body, de-indented besides, rewriting the block without a
+    keystroke. The editor body is `mathBodyForEdit` now: only the line
+    breaks at the body's edges go, the indentation stays, and an
+    untouched editor — visual pane included — commits the block's own
+    source (`taToBlock` got an identity guard: a source handed back
+    verbatim passes through, the alignment would have turned the
+    block-final lone `\r` of a paragraph-shaped block into a phantom
+    line). Pinned in `tests/web/line-endings.test.js` (the equation
+    editor keeps its indentation, an untouched equation is not saved, an
+    untouched visual editor writes the block's own source, an edited one
+    is saved as the field serializes it) and in the smoke test "an
+    untouched equation editor writes nothing" — red on the old code, in
+    a real browser, with MathLive's own field.
 29. Open (raw column): text that enters a raw segment by a way other than
     typing, paste or a completion — a drop, dictation, an editing command
     with several lines — can still create `<div>`s whose breaks

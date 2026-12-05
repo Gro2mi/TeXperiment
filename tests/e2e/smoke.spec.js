@@ -1251,9 +1251,8 @@ test('the equation and table editors save CRLF blocks with CRLF', async ({page})
         r.request().method() === 'POST'),
       editor.locator('button', {hasText: 'Save'}).click(),
     ]);
-    // the equation's lines keep the file's CRLF; the indentation the file
-    // had is not written back — the editor serializes the body itself
-    // (register #28)
+    // the equation's lines keep the file's CRLF; what was typed is the
+    // body, so its serialization is the user's own doing
     const disk = srv.readProjectFile('chapters/ch1.tex');
     expect(disk).toBe(before.replace(eq.source, BEGIN + CRLF + typed + CRLF + END));
     expect(allCrlf(disk)).toBe(true);
@@ -1298,6 +1297,48 @@ test('the equation and table editors save CRLF blocks with CRLF', async ({page})
     expect(allCrlf(tableText)).toBe(true);
     expect(saved.source).toBe(tableText);
   }, 'chapters/ch2.tex');
+});
+
+test('an untouched equation editor writes nothing', async ({page}) => {
+  // register #28: the editor serialized the body its own way, so an
+  // untouched save rewrote the block — the lines' indentation gone. The
+  // untouched editor commits the block's own source, in the visual pane
+  // (MathLive's own field) and in the LaTeX source one
+  const BS = String.fromCharCode(92);
+  const rel = 'chapters/ch1.tex';
+  await withCrlfChapterOne(async before => {
+    await stubProof(page);
+    await page.goto(srv.baseUrl);
+    await settleForEditing(page);
+    await exitSbsMode(page);
+    await page.waitForFunction(
+      () => !!(window.customElements && customElements.get('math-field')),
+      null, {timeout: 20000});
+    const doc = await currentDoc(srv);
+    const eq = doc.blocks.find(b => b.file === rel && b.type === 'math' &&
+      b.source.startsWith(BS + 'begin{equation}'));
+    expect(eq, 'the demo has an equation').toBeDefined();
+    const noSave = () => page.waitForResponse(
+      r => r.url().includes('/save') && r.request().method() === 'POST',
+      {timeout: 5000}).then(() => true, () => false);
+
+    await openFullEditor(page, eq.id);
+    const editor = page.locator(`.block[data-id="${eq.id}"] .editor`);
+    const firstTry = noSave();
+    await editor.locator('button', {hasText: 'Save'}).click();
+    await editor.waitFor({state: 'detached'});
+    expect(await firstTry).toBe(false);
+    expect(srv.readProjectFile(rel)).toBe(before);
+
+    await openFullEditor(page, eq.id);              // nothing saved: same id
+    const editor2 = page.locator(`.block[data-id="${eq.id}"] .editor`);
+    await editor2.locator('button', {hasText: 'LaTeX source'}).click();
+    const secondTry = noSave();
+    await editor2.locator('button', {hasText: 'Save'}).click();
+    await editor2.waitFor({state: 'detached'});
+    expect(await secondTry).toBe(false);
+    expect(srv.readProjectFile(rel)).toBe(before);
+  });
 });
 
 test('the raw file editor leaves an untouched CRLF file alone and saves what is typed with CRLF',
