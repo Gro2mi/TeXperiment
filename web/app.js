@@ -6018,13 +6018,22 @@ function applyGitHighlights() {
   });
 }
 
-async function fetchGitChanges() {
+// changed-block ids and word-level diffs — what the blocks render their
+// git marks and stage buttons from. `voidOld` drops the previous diffs
+// before asking: for an operation that invalidates them whatever the
+// next answer says (commit, discard), so a failed answer cannot keep
+// them on screen
+async function fetchGitChanges(voidOld = false) {
+  if (voidOld) state.gitDiff = {diffs: {}, ghosts: []};
   try {
     const ch = await papi('/git/changes');
     state.gitChanged = new Set(ch.ids);
   } catch (e) { /* status panel still works; highlighting stays as-is */ }
+  // a failed answer is not "nothing changed" — the last known diffs stay
+  // until an answer replaces them (at boot there is nothing to keep: the
+  // next refresh brings the first answer)
   try { state.gitDiff = await papi('/git/blockdiffs'); }
-  catch (e) { state.gitDiff = {diffs: {}, ghosts: []}; }
+  catch (e) { /* highlighting stays as-is */ }
   // per-block staged flags arrive as a top-level map — merge them
   // into the diff entries the stage/unstage buttons read
   const stg = state.gitDiff.staged || {};
@@ -6061,12 +6070,13 @@ async function refreshGit() {
   const sig = JSON.stringify([state.project, state.git, state.gitHl,
     state.gitShowDiff, state.diskHl, state.pushing,
     [...state.gitSel], state.gitMsgDraft]);
-  if (sig === _gitPanelSig) return;
-  renderGit();
+  if (sig !== _gitPanelSig) renderGit();
   // inline diff marks and ghosts live in the rendered blocks — re-render
-  // when the diff actually changed (not on every status refresh); the diff
-  // content is part of the signature, so re-editing an already-changed
-  // block refreshes its green/red word marks too
+  // when the diff actually changed (not on every status refresh). The
+  // blocks are not part of the panel signature, so this runs whatever
+  // the panel did above: a block edited in a file that is already listed
+  // as changed, a re-edit of an already-changed block and the first good
+  // answer after a failed one all leave the panel as it is (register #22)
   applyGitDiffRerender();
 }
 
@@ -6523,6 +6533,7 @@ async function gitPaths(op, paths) {
     await fetchGitChanges();
     applyGitHighlights();
     applyOutlineGitMarks();
+    applyGitDiffRerender(); // the blocks' own stage buttons follow the flags
   } catch (e) { toast(`Git ${op} failed: ` + e.message, e); }
     finally { gitBusyEnd(); }
 }
@@ -6539,7 +6550,7 @@ async function gitDiscard(paths) {
   try {
     const res = await ppost('/git/discard', {paths});
     state.git = res.status;
-    await fetchGitChanges();
+    await fetchGitChanges(true);
     applyGitHighlights();
     applyOutlineGitMarks();
     refreshDoc(); // the worktree changed underneath us
@@ -6565,7 +6576,7 @@ async function gitCommit(ta, andPush = false) {
     ta.value = '';
     state.gitMsgDraft = ''; // only success clears the draft
     try { sessionStorage.removeItem('git-msg'); } catch (e) {}
-    await fetchGitChanges();
+    await fetchGitChanges(true);
     applyGitHighlights();
     applyOutlineGitMarks();
     applyGitDiffRerender(); // HEAD moved — green/red marks must clear now
@@ -6663,7 +6674,7 @@ async function commitWholeFile(path) {
     state.gitMsgDraft = '';
     try { sessionStorage.removeItem('git-msg'); } catch (e) {}
     renderGit();
-    await fetchGitChanges();
+    await fetchGitChanges(true);
     applyGitHighlights();
     applyOutlineGitMarks();
     applyGitDiffRerender(); // HEAD moved — green/red marks must clear now

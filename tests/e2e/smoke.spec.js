@@ -1284,6 +1284,44 @@ test('per-block stage buttons stage exactly one block', async ({page}) => {
   expect(srv.git('diff', '--cached', '--', 'chapters/ch2.tex')).toBe('');
 });
 
+// editing a second block of a file that is already listed as changed
+// alters nothing the git panel shows — the new block must still get its
+// stage button (TESTING.md #22). Self-sufficient: it makes the file
+// changed itself, so it also holds in a fresh project
+test('per-block stage buttons follow a block edited in an already-changed file',
+  async ({page}) => {
+    await stubProof(page);
+    await page.goto(srv.baseUrl);
+    await settleForEditing(page);
+    const doc = await currentDoc(srv);
+    const paras = doc.blocks.filter(
+      b => b.file === 'chapters/ch2.tex' && b.type === 'paragraph');
+    const [first, second] = paras;
+    // the click refreshes status → changes → blockdiffs in sequence: the
+    // last answer means the refresh has been applied
+    const refreshAndSettle = async () => {
+      await page.locator('#gitpanel .githead button.gbtn', {hasText: '↻'})
+        .click();
+      await page.waitForResponse(r => r.url().includes('/git/blockdiffs'));
+    };
+    await apiSaveBlock(srv, first.id, first.source + ' First-block edit.');
+    await refreshAndSettle();
+    const firstBtn = page.locator(`.block[data-id="${first.id}"]`)
+      .locator('button.stage-block').first();
+    await expect(firstBtn).toBeAttached({timeout: 10000});
+    await apiSaveBlock(srv, second.id, second.source + ' Second-block edit.');
+    await refreshAndSettle();
+    const secondBlock = page.locator(`.block[data-id="${second.id}"]`);
+    const secondBtn = secondBlock.locator('button.stage-block').first();
+    await expect(secondBtn, 'the newly edited block gets its stage button')
+      .toBeAttached({timeout: 10000});
+    await secondBlock.hover();
+    await expect(secondBtn).toBeVisible();
+    // leave the project as it was for the following tests
+    await apiSaveBlock(srv, first.id, first.source);
+    await apiSaveBlock(srv, second.id, second.source);
+  });
+
 test('the git diff modal opens and closes', async ({page}) => {
   await stubProof(page);
   await page.goto(srv.baseUrl);

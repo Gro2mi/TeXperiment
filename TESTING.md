@@ -487,3 +487,41 @@ surrounding code — entries move out when fixed:
     bytes — the document model carries block sources and offsets, not
     the text between them — so the server has to send the separator per
     block, with a byte-exact round-trip test. Not fixed.
+22. **Fixed** (stage-button pass): the per-block stage buttons and the
+    inline git marks followed the block diff only when the git panel's
+    own inputs changed as well. `refreshGit` compares a signature of what
+    the panel shows (status payload, toggles, selection, draft) and
+    returned early when it was unchanged — a `return` that the
+    missed-click pass (#16c) placed above the older
+    `applyGitDiffRerender()`, the only call that brings a changed diff to
+    the rendered blocks, and the blocks are not part of that signature.
+    Three ways in, all captured: (a) deterministic — a block edited in a
+    file that is already listed as changed alters nothing the panel
+    shows, so it never got its stage button, and a re-edit of an
+    already-changed block kept its old word marks; (b) a refresh in
+    flight across a document re-render — `renderAll` builds the panel
+    too, so the reload that follows a save records the signature from a
+    status that a refresh has just delivered while that refresh's diff
+    answer is still on its way; the answer is then dropped (a real
+    browser showed the rendered-diff signature still at its boot value
+    two seconds after the diff had arrived); (c) a failed
+    `/git/blockdiffs` answer, which the client rendered as "no block has
+    a diff" and never corrected. (c) is what the smoke test "per-block
+    stage buttons stage exactly one block" ran into under load: with
+    every boot-time answer made to fail it fails deterministically on the
+    old code and passes with the fix. Not identified: which physical
+    failure produced the bad answer in the natural runs — the original
+    failure was never captured (Playwright clears its artifacts on every
+    run, and 23 instrumented runs on an idle machine did not fail). The
+    same gate left the blocks' buttons in their old state after a file
+    was staged from the panel. Fix: `applyGitDiffRerender()` runs on every
+    refresh, independent of the panel signature (which keeps its purpose
+    — the panel is rebuilt only when its inputs change); a failed diff
+    answer keeps the last known diffs instead of wiping them; commit and
+    discard drop the old diffs before asking, so a failed answer cannot
+    keep committed marks on screen; `gitPaths` re-renders the blocks
+    after staging. Pinned in `git-diff-rerender.test.js` (eight tests;
+    six red on the old code, two pin behaviour it already had and were
+    mutation-checked against the fix) and in the smoke test "per-block
+    stage buttons follow a block edited in an already-changed file" (red
+    on the old code in a real browser).
