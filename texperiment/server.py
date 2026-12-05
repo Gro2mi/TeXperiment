@@ -193,6 +193,7 @@ class Store:
 
     # -- model ------------------------------------------------------------
     def rebuild(self):
+        """Re-parse every project file. True when the model changed."""
         with self.lock:
             files = resolve_files(self.main_path)
             blocks, fentries = [], []
@@ -229,11 +230,17 @@ class Store:
                         b['meta'] = meta
                     blocks.append(b)
                 fentries.append({'path': rel, 'encoding': enc})
-            self.doc = {
+            doc = {
                 'main': self.main_path.relative_to(self.root).as_posix(),
                 'files': fentries,
                 'blocks': blocks,
             }
+            # True when the model differs from the previous one: the
+            # watcher must not reload clients for an event that changes
+            # nothing (its own write, seen after the suppression window)
+            changed = getattr(self, 'doc', None) != doc
+            self.doc = doc
+            return changed
 
     def _block(self, bid):
         for b in self.doc['blocks']:
@@ -791,8 +798,17 @@ def create_app(initial_mains=(), port=8080, proof_engine=None, engine='auto'):
 
         def on_change():
             try:
-                proj.store.rebuild()
+                changed = proj.store.rebuild()
             except Exception:
+                return
+            # should_process drops our own writes for 1.5 s, measured when
+            # the event arrives, and remembers only the last write: a slow
+            # machine delivers the event later, and a second file's write
+            # is not covered at all. The rebuild then yields the model the
+            # write already produced — nothing changed for the client, and
+            # a reload would rebuild its panels under the pointer and flag
+            # the user's own save as a change on disk
+            if not changed:
                 return
             broadcast({'type': 'reload', 'project': proj.id, 'doc': proj.store.doc})
 

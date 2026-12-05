@@ -198,6 +198,19 @@ def test_op_save_changes_disk_bytes(demo_project):
     assert '\\end{mycustomenv}' in text
 
 
+def test_rebuild_reports_whether_the_model_changed(demo_project):
+    """The watcher relies on this: an event for our own write rebuilds to
+    the model the write already produced, and that is not a change."""
+    store = Store(demo_project / 'main.tex')
+    assert store.rebuild() is False   # nothing happened since the last parse
+    b = find_block(store, 'Chapter two arrives', file='chapters/ch2.tex')
+    store.op_save(b['id'], 'Own write, parsed by the write itself.')
+    assert store.rebuild() is False   # our own write, seen again
+    ch1 = demo_project / 'chapters' / 'ch1.tex'
+    ch1.write_bytes(ch1.read_bytes() + b'\r\nExternal paragraph.\r\n')
+    assert store.rebuild() is True
+
+
 def test_op_insert_single_block_returns_id(demo_project):
     store = Store(demo_project / 'main.tex')
     b = find_block(store, 'Chapter two arrives', file='chapters/ch2.tex')

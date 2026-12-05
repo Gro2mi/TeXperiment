@@ -525,3 +525,27 @@ surrounding code — entries move out when fixed:
     mutation-checked against the fix) and in the smoke test "per-block
     stage buttons follow a block edited in an already-changed file" (red
     on the old code in a real browser).
+23. **Fixed** (found while verifying #22): the app's own save could reach
+    the page as an external change. `should_process` suppresses watcher
+    events for the store's own writes for 1.5 s, measured when the event
+    arrives, and remembers only the last write. Two holes, both
+    reproduced with the real watcher: (a) two saves in quick succession —
+    the first file's event is not covered and was broadcast as a reload
+    on an idle machine; (b) on a slow machine the watcher thread can get
+    to the event more than 1.5 s after the write (captured in a real
+    browser: a reload 2 s after an API save; deterministic in a harness
+    that holds the GIL for 1.8 s after each write — 4 of 4 own writes
+    fired, with 1.0 s none). A reload makes every page re-render and
+    rebuild its panels — `renderAll` builds the git panel too — which
+    eats a click that lands on it: the smoke test "git panel:
+    discard-all, stage, unstage, commit" lost its Stage click this way
+    in a slow full-suite run (panel text at the failure: no busy banner,
+    the file still unstaged), and the page flags the user's own save as
+    a change on disk (`applyDoc(…, fromDisk)`). Fix: `Store.rebuild()`
+    returns whether the model changed and the watcher broadcasts only
+    then — an event for our own write rebuilds to the model the write
+    already produced, whatever the timing. Pinned in `test_store_ops.py`
+    (`test_rebuild_reports_whether_the_model_changed`) and in two
+    real-watcher WebSocket tests in `test_api.py`. Intended side effect:
+    a `.tex` event that leaves the model unchanged (a touch, a change in
+    a file outside the document) no longer reloads clients.

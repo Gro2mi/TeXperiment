@@ -9,6 +9,7 @@ resolution, graphics serving with ETags, compile fallbacks, static
 serving, and the WebSocket reload broadcast with a real watcher.
 """
 import json
+import os
 import queue
 import shutil
 import subprocess
@@ -713,3 +714,54 @@ def test_watcher_rebuilds_doc_on_external_change(demo_project):
                 break
             time.sleep(0.2)
         assert found, 'watcher did not rebuild the doc within 10 s'
+
+
+def test_watcher_does_not_reload_for_two_own_writes_in_a_row(demo_project):
+    """should_process remembers only the LAST write, so the first of two
+    quick saves has an unsuppressed watcher event. It rebuilds to the
+    model the saves already produced — not a change, so no reload: a
+    reload makes every page re-render and rebuild its panels under the
+    pointer."""
+    app = create_app([str(demo_project / 'main.tex')], port=9999,
+                     proof_engine='spellcheck')
+    with TestClient(app) as c:
+        pid = c.get('/api/projects').json()[0]['id']
+        blocks_ = c.get(f'/api/project/{pid}/doc').json()['blocks']
+        first = next(b['id'] for b in blocks_
+                     if b['file'] == 'chapters/ch1.tex' and b['type'] == 'paragraph')
+        second = next(b['id'] for b in blocks_
+                      if b['file'] == 'chapters/ch2.tex' and b['type'] == 'paragraph')
+        with c.websocket_connect('/ws') as ws:
+            for bid, text in ((first, 'First own write.'),
+                              (second, 'Second own write.')):
+                r = c.post(f'/api/project/{pid}/block/{bid}/save',
+                           json={'source': text})
+                assert r.status_code == 200
+            msgs = ws_messages(ws, timeout=1.5)
+        reloads = [m for m in msgs if m.get('type') == 'reload']
+        assert reloads == [], reloads
+
+
+def test_watcher_does_not_reload_for_an_own_write_seen_late(demo_project):
+    """should_process suppresses our own writes for 1.5 s, measured when
+    the event arrives — on a slow machine it arrives later (captured: 2 s
+    after the save). The rebuild then yields the same model: nothing
+    changed for the client, and a reload would also flag the user's own
+    save as a change on disk."""
+    app = create_app([str(demo_project / 'main.tex')], port=9999,
+                     proof_engine='spellcheck')
+    own = 'Own write, then a late watcher event.'
+    with TestClient(app) as c:
+        pid = c.get('/api/projects').json()[0]['id']
+        bid = bid_by_prefix(c, pid, 'Chapter two arrives', file='chapters/ch2.tex')
+        ch2 = demo_project / 'chapters' / 'ch2.tex'
+        with c.websocket_connect('/ws') as ws:
+            r = c.post(f'/api/project/{pid}/block/{bid}/save',
+                       json={'source': own})
+            assert r.status_code == 200
+            time.sleep(1.6)         # past the suppression window
+            os.utime(ch2, None)     # same bytes, new timestamp: an event
+            msgs = ws_messages(ws, timeout=1.5)
+        assert ch2.read_bytes().count(own.encode()) == 1
+        reloads = [m for m in msgs if m.get('type') == 'reload']
+        assert reloads == [], reloads
