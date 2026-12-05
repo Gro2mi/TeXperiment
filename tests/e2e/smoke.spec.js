@@ -959,35 +959,95 @@ test('raw column: clicking back into a re-rendered segment keeps the typed text'
     expect(srv.readProjectFile('chapters/ch1.tex')).toContain('TWO ');
   });
 
+// chapter one with CRLF line endings, whatever the checkout has (the demo
+// is LF on the Linux runner, CRLF on Windows): an external rewrite, which
+// the watcher turns into the model. `run` gets the file as it is now. The
+// original bytes go back afterwards and the model is waited back into
+// step — a later API save against a stale model would hit the drift
+// fallback
+async function withCrlfChapterOne(run) {
+  const rel = 'chapters/ch1.tex';
+  const original = srv.readProjectFile(rel);
+  const sources = async () => JSON.stringify(
+    (await currentDoc(srv)).blocks.filter(b => b.file === rel)
+      .map(b => b.source));
+  const sourcesBefore = await sources();
+  const crlf = original.replace(/\r?\n/g, '\r\n');
+  try {
+    if (crlf !== original) {
+      srv.writeProjectFile(rel, crlf);
+      await expect.poll(async () => (await sources()) !== sourcesBefore,
+        {timeout: 15000}).toBe(true);
+    }
+    await run(srv.readProjectFile(rel));
+  } finally {
+    srv.writeProjectFile(rel, original);
+    await expect.poll(sources, {timeout: 15000}).toBe(sourcesBefore);
+  }
+}
+
 test('raw column: typing that starts right after the click lands as typed, in a CRLF file',
   async ({page}) => {
-    await openRawColumn(page);
-    // the first multi-line CRLF paragraph there is. Which one it is depends
-    // on the tests before this one (they replace paragraphs), and the blank
-    // lines between blocks are LF in the raw column whatever the file has
-    // (TESTING.md #21) — only line breaks INSIDE a block carry the file's
-    // own bytes
-    const index = await page.evaluate(() =>
-      [...document.querySelectorAll('.sbsfileseg')].findIndex(el =>
-        el._realSrc.includes('\r\n') &&
-        !!el.closest('.sbsrow').querySelector('.block.b-paragraph')));
-    expect(index).toBeGreaterThanOrEqual(0);      // the demo is a CRLF project
-    const seg = page.locator('.sbsfileseg').nth(index);
-    const original = await seg.evaluate(el => el._realSrc);
-    await seg.click();
-    await page.keyboard.type('quite ');           // the caret frame is still pending
-    await page.waitForTimeout(200);               // let the frame fire
-    // the typed text is ONE piece, and nothing else in the segment changed
-    // — captured in a real run: the frame moved the caret after the first
-    // keystrokes, the word was split in three, and a \r\n became \n\n in
-    // text that was then saved
-    const text = await seg.textContent();
-    expect(text.split('quite ').length).toBe(2);
-    expect(text.replace('quite ', '')).toBe(original);
-    // cancelled on purpose — nothing is written, the bytes above are what
-    // the save would have sent
-    await page.keyboard.press('Escape');
-    await expect(seg).not.toContainText('quite ');
+    await withCrlfChapterOne(async () => {
+      await openRawColumn(page);
+      // the first paragraph of chapter one is multi-line: its segment
+      // carries CRLFs INSIDE the block, not only in the separator after
+      // it — that is where a misplaced caret could scatter what was typed
+      const index = await page.evaluate(() =>
+        [...document.querySelectorAll('.sbsfileseg')].findIndex(el =>
+          el._realSrc.includes('\r\n') &&
+          !!el.closest('.sbsrow').querySelector('.block.b-paragraph') &&
+          window.eval('state').doc.blocks.some(b =>
+            b.id === el.dataset.blockId && b.source.includes('\r\n'))));
+      expect(index).toBeGreaterThanOrEqual(0);
+      const seg = page.locator('.sbsfileseg').nth(index);
+      const original = await seg.evaluate(el => el._realSrc);
+      await seg.click();
+      await page.keyboard.type('quite ');           // the caret frame is still pending
+      await page.waitForTimeout(200);               // let the frame fire
+      // the typed text is ONE piece, and nothing else in the segment changed
+      // — captured in a real run: the frame moved the caret after the first
+      // keystrokes, the word was split in three, and a \r\n became \n\n in
+      // text that was then saved
+      const text = await seg.textContent();
+      expect(text.split('quite ').length).toBe(2);
+      expect(text.replace('quite ', '')).toBe(original);
+      // cancelled on purpose — nothing is written, the bytes above are what
+      // the save would have sent
+      await page.keyboard.press('Escape');
+      await expect(seg).not.toContainText('quite ');
+    });
+  });
+
+test('raw column: a save leaves a CRLF file byte-identical but for what was typed',
+  async ({page}) => {
+    // register #21: the column rebuilds the whole file from the document
+    // model before it saves. The gaps between blocks used to come back as
+    // LF whatever the file had (each CRLF as two LFs) and everything after
+    // the last block was dropped
+    await withCrlfChapterOne(async before => {
+      expect(before.split('\r\n').length).toBeGreaterThan(20);
+      expect(before.replace(/\r\n/g, '').includes('\n')).toBe(false);
+      await openRawColumn(page);
+      const first = page.locator('.sbsfileseg[data-file="chapters/ch1.tex"]')
+        .first();
+      await first.click();
+      // the mousedown puts the caret on the clicked line in the next frame:
+      // let that land before the caret is moved on purpose
+      await page.evaluate(() => new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await page.keyboard.press('Control+Home');
+      await page.keyboard.type('X');
+      // what the commit sends: the file with exactly one character more
+      expect(await page.evaluate(f => window.rawFileText(f),
+        'chapters/ch1.tex')).toBe('X' + before);
+      await Promise.all([
+        page.waitForResponse(r => r.url().includes('/file') &&
+          r.request().method() === 'PUT'),
+        page.keyboard.press('Control+Enter'),
+      ]);
+      expect(srv.readProjectFile('chapters/ch1.tex')).toBe('X' + before);
+    });
   });
 
 test('inline editor: an open editor survives an unguarded re-render', async ({page}) => {

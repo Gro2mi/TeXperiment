@@ -19,6 +19,7 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
+from helpers import set_line_endings
 
 from texperiment.server import create_app
 from texperiment.storage import FileStore
@@ -795,3 +796,54 @@ def test_external_change_right_after_an_own_write_is_reloaded(demo_project):
             'the external change was swallowed as our own write'
         assert any(m.get('type') == 'reload' and m.get('self') is None
                    for m in msgs), msgs
+
+
+# -- document model vs the raw column's file rebuild -------------------------
+
+@pytest.mark.parametrize('endings', ['crlf', 'lf', 'mixed'])
+def test_doc_rebuilds_files_byte_for_byte_and_saves_back_unchanged(
+        demo_project, endings):
+    """The raw column rebuilds a whole file on the client from the doc —
+    lead + sum of source + sep — and saves it with PUT /file. Over the
+    wire that rebuild must be the file, byte for byte, before and after an
+    edit, and saving an untouched rebuild must not change one byte
+    (TESTING.md #21: CRLF gaps came back as LF, the file's tail was
+    dropped)."""
+    set_line_endings(demo_project, endings)
+    app = create_app([str(demo_project / 'main.tex')], port=9999,
+                     proof_engine='spellcheck')
+    c = TestClient(app)
+    pid = c.get('/api/projects').json()[0]['id']
+
+    def rebuilt(doc):
+        # exactly what web/app.js concatenates per file
+        return {f['path']: f['lead'] + ''.join(
+            b['source'] + b['sep'] for b in doc['blocks'] if b['file'] == f['path'])
+            for f in doc['files']}
+
+    def encode(doc, rel, text):
+        enc = next(f['encoding'] for f in doc['files'] if f['path'] == rel)
+        return text.encode(enc or 'utf-8')
+
+    def disk():
+        return {p.relative_to(demo_project).as_posix(): p.read_bytes()
+                for p in demo_project.rglob('*.tex')}
+
+    before = disk()
+    doc = c.get(f'/api/project/{pid}/doc').json()
+    for rel, text in rebuilt(doc).items():
+        assert encode(doc, rel, text) == before[rel], rel
+    # an edit through the block API: the model still rebuilds exactly
+    bid = bid_by_prefix(c, pid, 'Chapter two arrives', file='chapters/ch2.tex')
+    r = c.post(f'/api/project/{pid}/block/{bid}/save',
+               json={'source': 'Edited through the block API.'})
+    assert r.status_code == 200
+    after_edit = disk()
+    doc = r.json()['doc']
+    for rel, text in rebuilt(doc).items():
+        assert encode(doc, rel, text) == after_edit[rel], rel
+    # the raw column's save of an untouched rebuild changes nothing
+    for rel, text in rebuilt(doc).items():
+        r = c.put(f'/api/project/{pid}/file', json={'path': rel, 'source': text})
+        assert r.status_code == 200, rel
+    assert disk() == after_edit

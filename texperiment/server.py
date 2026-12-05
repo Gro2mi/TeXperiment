@@ -210,8 +210,8 @@ class Store:
             for fi, fp in enumerate(files):
                 text, enc = read_text_preserve(fp)
                 rel = fp.relative_to(self.root).as_posix()
-                for bi, (typ, s, e, meta) in enumerate(
-                        parse_file(text, is_main=(fp == self.main_path))):
+                spans = list(parse_file(text, is_main=(fp == self.main_path)))
+                for bi, (typ, s, e, meta) in enumerate(spans):
                     src = gitops._norm_src(text[s:e])
                     old = next((pid for pf, ps, pid in prev
                                 if pf == rel and ps == src and pid not in taken),
@@ -224,12 +224,23 @@ class Store:
                             n += 1           # the positional id already used
                             bid = f'f{fi}b{bi}x{n}'
                     taken.add(bid)
+                    # the text from this block's end to the next block's
+                    # start, or the end of the file: with it the document
+                    # model rebuilds the file byte for byte (the raw column
+                    # saves whole files) — the spans alone do not say which
+                    # line endings the gaps carry, or what follows the last
+                    # block
+                    nxt = spans[bi + 1][1] if bi + 1 < len(spans) else len(text)
                     b = {'id': bid, 'file': rel, 'type': typ,
-                         'start': s, 'end': e, 'source': text[s:e]}
+                         'start': s, 'end': e, 'source': text[s:e],
+                         'sep': text[e:nxt]}
                     if meta:
                         b['meta'] = meta
                     blocks.append(b)
-                fentries.append({'path': rel, 'encoding': enc})
+                # what precedes the first block: the file is
+                # lead + sum(source + sep)
+                fentries.append({'path': rel, 'encoding': enc,
+                                 'lead': text[:spans[0][1]] if spans else text})
             doc = {
                 'main': self.main_path.relative_to(self.root).as_posix(),
                 'files': fentries,

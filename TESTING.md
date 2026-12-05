@@ -477,16 +477,31 @@ surrounding code — entries move out when fixed:
     of the autocomplete test; that delay was masking how often the frame
     race struck — with the helper corrected, the test failed 4 of 6 runs
     before the fix and passes 5 of 5 after it.
-21. Open (raw column, CRLF files): `sepAfterBlock` rebuilds the
-    whitespace between two blocks as `'\n'.repeat(gap)` — the right
-    length, always LF. A save through the raw column therefore turns
-    every blank line between blocks of a CRLF file into LF-only bytes:
-    one character typed into a raw segment of the demo (CRLF) and saved
-    took `chapters/ch1.tex` from 55 CRLF / 0 LF to 25 CRLF / 28 LF.
-    Deterministic, no timing involved. The client cannot know the real
-    bytes — the document model carries block sources and offsets, not
-    the text between them — so the server has to send the separator per
-    block, with a byte-exact round-trip test. Not fixed.
+21. **Fixed** (raw column, CRLF files): the column rebuilds a whole file
+    from the document model before it saves it (`PUT /file`), and the
+    model carried only the block sources and their offsets —
+    `sepAfterBlock` estimated the gap between two blocks as
+    `'\n'.repeat(gap)`, and nothing said what precedes the first block or
+    follows the last. Measured on the demo: (a) every line break between
+    blocks lost its CR, and since the gap was counted in characters each
+    CRLF came back as two LFs — `main.tex` went from 40 CRLF to 31 CRLF +
+    18 lone LF, twice the blank lines; (b) everything after a file's last
+    block was deleted — `chapters/ch2.tex` its final line break,
+    `chapters/ch1.tex` 31 bytes of trailing blank lines; (c) anything
+    before the first block would have been (the demo has none). An LF file
+    lost only its tail. Fix: the server sends the real text with the
+    model — `sep` per block (from its end to the next block's start, or
+    the end of the file) and `lead` per file (what precedes its first
+    block) — so that `lead + Σ(source + sep)` is the file byte for byte;
+    the client uses both and keeps the estimate only for documents that
+    come without them. The identity is now `assert_doc_consistent`'s
+    (it runs after every Store op, the golden sequence included) and is
+    pinned for CRLF, LF and mixed files over HTTP, an unchanged save round
+    trip included. Red in a real browser: one character typed into a raw
+    segment of a CRLF chapter and committed left the file equal to
+    `character + file` only after the fix. The two CRLF smoke tests now
+    rewrite chapter one to CRLF themselves and restore it — the demo is LF
+    on the Linux runner, where the older one would have failed.
 22. **Fixed** (stage-button pass): the per-block stage buttons and the
     inline git marks followed the block diff only when the git panel's
     own inputs changed as well. `refreshGit` compares a signature of what
@@ -563,3 +578,8 @@ surrounding code — entries move out when fixed:
     The `.bib` and figure watchers keep the filter (their callbacks are
     cheap refreshes). Pinned in `test_api.py`
     (`test_external_change_right_after_an_own_write_is_reloaded`).
+25. Open (raw column, line endings): Enter in a raw segment inserts `\n`
+    whatever the file's line endings are (the inline editor follows the
+    block's own convention since #18). A typed break in a CRLF file
+    therefore leaves a mixed file; everything else in the file is
+    preserved since #21. Not fixed.

@@ -2437,10 +2437,15 @@ function insertFiller(b, hidden = false) {
 /* as flat text; commit saves the WHOLE file.                          */
 /* ------------------------------------------------------------------ */
 
-// the whitespace between one block's end and the next block's start in
-// the same file — part of the segment text so the column reads like the
-// continuous file (block spans come from the server's parse)
+// the text between one block's end and the next block's start in the
+// same file (the rest of the file after the last block) — part of the
+// segment text so the column reads like the continuous file. The server
+// sends it: with it the model rebuilds the file byte for byte, which the
+// spans alone cannot — not which line endings the gaps carry, not what
+// follows the last block. The estimate below only serves documents that
+// come without it (register #21)
 function sepAfterBlock(b) {
+  if (b.sep !== undefined) return b.sep;
   const NL = String.fromCharCode(10);
   if (!state.doc) return NL + NL;
   const blocks = state.doc.blocks;
@@ -2449,6 +2454,13 @@ function sepAfterBlock(b) {
   if (!next || next.file !== b.file || next.start === undefined) return '';
   const gap = Math.max(0, next.start - b.end);
   return gap ? NL.repeat(gap) : '';
+}
+
+// what precedes the first block of a file — the first segment starts with
+// it, so the column holds the whole file
+function fileLead(path) {
+  const f = state.doc && state.doc.files && state.doc.files.find(x => x.path === path);
+  return (f && f.lead) || '';
 }
 
 // one editable segment per block: its source + trailing separator
@@ -2464,7 +2476,8 @@ function rawSeg(b, firstOfFile, lastOfFile) {
   // only. The real source is kept on the segment: focusing (mousedown)
   // expands it back, so edits always happen on the actual file text and
   // saves keep the original blank-line layout intact
-  seg._realSrc = b.source + sepAfterBlock(b);
+  seg._realSrc = (firstOfFile ? fileLead(b.file) : '') +
+    b.source + sepAfterBlock(b);
   // (\r?\n) captured, run of 2+ of the SAME ending collapsed to one pair
   seg._dispSrc = seg._realSrc.replace(/(\r?\n)(?:\1){2,}/g, '$1$1');
   seg._expanded = false;
@@ -2497,7 +2510,7 @@ function rawFileText(path) {
 // the pristine file content as last saved (from the doc model)
 function rawFileOriginal(path) {
   if (!state.doc) return '';
-  return state.doc.blocks
+  return fileLead(path) + state.doc.blocks
     .filter(b => b.file === path)
     .map(b => b.source + sepAfterBlock(b))
     .join('');

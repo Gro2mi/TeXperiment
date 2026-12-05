@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 import pytest
-from helpers import assert_doc_consistent, find_block
+from helpers import assert_doc_consistent, find_block, set_line_endings
 
 from texperiment.resolver import read_text_preserve
 from texperiment.server import Store
@@ -209,6 +209,40 @@ def test_rebuild_reports_whether_the_model_changed(demo_project):
     ch1 = demo_project / 'chapters' / 'ch1.tex'
     ch1.write_bytes(ch1.read_bytes() + b'\r\nExternal paragraph.\r\n')
     assert store.rebuild() is True
+
+
+@pytest.mark.parametrize('endings', ['crlf', 'lf', 'mixed'])
+def test_model_rebuilds_every_file_byte_for_byte(demo_project, endings):
+    """The raw column saves whole files that the client rebuilds from the
+    model: lead + sum of source + sep. The block spans alone did not carry
+    the bytes between blocks (their line endings) nor what follows the
+    last block, so a save through the raw column rewrote every CRLF gap
+    as LF and dropped the file's tail (TESTING.md #21). The invariant is
+    assert_doc_consistent's; this pins it for each line-ending flavour,
+    before and after an edit."""
+    set_line_endings(demo_project, endings)
+    store = Store(demo_project / 'main.tex')
+    assert_doc_consistent(store)
+    ch1 = (demo_project / 'chapters' / 'ch1.tex').read_bytes()
+    blocks_ = [blk for blk in store.doc['blocks']
+               if blk['file'] == 'chapters/ch1.tex']
+    gaps = [blk['sep'] for blk in blocks_]
+    text = ''.join(blk['source'] + blk['sep'] for blk in blocks_)
+    if endings == 'crlf':
+        assert (ch1.count(b'\r\n'), ch1.count(b'\n')) == (55, 55)
+        assert text.count('\r\n') == text.count('\n') == text.count('\r'), \
+            'every line break of the rebuild is a CRLF'
+    elif endings == 'lf':
+        assert ch1.count(b'\r') == 0 and text.count('\r') == 0
+    else:
+        assert b'\r\n' in ch1 and ch1.count(b'\n') > ch1.count(b'\r\n')
+        assert text.count('\r\n') > 0 and text.count('\n') > text.count('\r')
+    # what follows the last block travels with it: ch1 ends with blank lines
+    assert gaps[-1].strip('\r\n') == '' and gaps[-1]
+    assert ch1.endswith(gaps[-1].encode())
+    block = find_block(store, 'Chapter two arrives', file='chapters/ch2.tex')
+    store.op_save(block['id'], 'Edited, with the gaps intact.')
+    assert_doc_consistent(store)
 
 
 def test_op_insert_single_block_returns_id(demo_project):
