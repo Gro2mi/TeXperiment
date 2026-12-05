@@ -1418,6 +1418,40 @@ test('a block inserted through the ＋ menu follows a CRLF file', async ({page})
   });
 });
 
+test('the align command rewrites a mixed file to its majority, then says there is nothing left',
+  async ({page}) => {
+    const rel = 'chapters/ch1.tex';
+    await withCrlfChapterOne(async before => {
+      await stubProof(page);
+      await page.goto(srv.baseUrl);
+      await settleForEditing(page);
+      // plant one LF among the CRLFs, the way the pre-#25 bugs left them
+      const sources = async () => JSON.stringify(
+        (await currentDoc(srv)).blocks.filter(b => b.file === rel)
+          .map(b => b.source));
+      const s0 = await sources();
+      srv.writeProjectFile(rel, before.replace(CRLF, '\n'));
+      await expect.poll(async () => (await sources()) !== s0,
+        {timeout: 15000}).toBe(true);
+
+      const align = () => Promise.all([
+        page.waitForResponse(r => r.url().includes('/align-line-endings') &&
+          r.request().method() === 'POST'),
+        page.locator('#eolbtn').click(),
+      ]);
+      await align();
+      expect(srv.readProjectFile(rel)).toBe(before);   // byte for byte back
+      await expect(page.locator('#toast'))
+        .toContainText('chapters/ch1.tex');
+      await expect(page.locator('#toast')).toContainText('CRLF');
+
+      await align();
+      await expect(page.locator('#toast'))
+        .toContainText('consistent');
+      expect(srv.readProjectFile(rel)).toBe(before);
+    });
+  });
+
 test('inline editor: Enter in a one-line block keeps a CRLF file CRLF',
   async ({page}) => {
     // register #18 made a typed break follow the block's own convention —

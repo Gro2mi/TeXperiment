@@ -655,10 +655,11 @@ surrounding code — entries move out when fixed:
     `tests/web/ce-source-from-dom.test.js` (four of 30),
     `test_store_ops.py` (`test_op_insert_takes_the_files_line_endings`,
     red for a CRLF file) and nine smoke tests, red on the old code in a
-    real browser. Not changed: a file
-    that is already mixed stays as it is — new breaks in it take the
-    majority convention — the app does not rewrite what the user did not
-    edit.
+    real browser. Not changed: a file that is already mixed stays as it is
+    — new breaks in it take the majority convention — the app does not
+    rewrite what the user did not edit. Whole files can be aligned on
+    request: the toolbar's align-line-endings command (register #30) turns
+    every break of every document file into the file's own convention.
 26. **Fixed** (CI run #24 on `e34a44c`, 2026-12-04): three of the four
     jobs failed on a dependency released that day, without a change in
     this repository. CI installs `requirements.txt` unpinned on every
@@ -758,3 +759,19 @@ surrounding code — entries move out when fixed:
     (three tests) and in the smoke test "raw column: lines a drop leaves
     as `<div>`s survive the commit, in a CRLF file" — red on the old
     code.
+30. New command (align line endings): the toolbar's ↵ button sends
+    `POST /align-line-endings`; the server rewrites every document file
+    in its own convention — the kind of break it has more of, the same
+    rule the editors follow (#25) — and a consistent file is not
+    touched. One stray break of the other kind, as the pre-#25/#8 bugs
+    left them, makes the file mixed; the command turns it back into the
+    byte for byte what the consistent file was. One history entry for
+    the whole command (one undo puts the mixed bytes back), idempotent,
+    a toast names what changed or says there was nothing to align; the
+    client commits dirty raw buffers first, so the rewrite cannot
+    clobber an unsaved one. Pinned in `test_store_ops.py` and over HTTP
+    in `test_api.py` (CRLF and LF majorities, exact bytes, untouched
+    neighbours, idempotence, undo/redo), in `tests/web/line-endings.test.js`
+    (the send and the toasts) and in the smoke test "the align command
+    rewrites a mixed file to its majority, then says there is nothing
+    left" — red on the old code, in a real browser.

@@ -35,7 +35,7 @@ const DOC = {main: 'ch.tex',
       sep: '\n', meta: {}}]};
 
 // what the server answers, and every POST/PUT the app sends meanwhile
-function stubServer(gets = {}) {
+function stubServer(gets = {}, posts = {}) {
   const sends = [];
   const real = w.fetch;
   const reply = body => ({ok: true, status: 200, statusText: 'OK',
@@ -43,6 +43,9 @@ function stubServer(gets = {}) {
   w.fetch = async (url, opts) => {
     if (opts && opts.method && opts.method !== 'GET') {
       sends.push({url: String(url), body: opts.body ? JSON.parse(opts.body) : null});
+      for (const [frag, value] of Object.entries(posts)) {
+        if (String(url).includes(frag)) return reply(value);
+      }
       return reply({doc: state.doc});
     }
     for (const [frag, value] of Object.entries(gets)) {
@@ -724,5 +727,31 @@ describe('the raw column', () => {
     seg.dispatchEvent(new w.Event('input', {bubbles: true}));
     expect(seg.textContent).toBe('one' + CRLF + 'two');
     state.sbsFiles.delete('ch.tex');
+  });
+});
+
+describe('the align-line-endings command', () => {
+  it('sends the command and names the files it aligned', async () => {
+    state.doc = DOC;
+    state.project = 'p1';
+    const {sends, restore} = stubServer({}, {'/align-line-endings': {
+      changed: [{path: 'ch.tex', eol: CRLF}], doc: DOC}});
+    await w.alignEol();
+    expect(sends[0].url).toContain('/align-line-endings');
+    const t = doc.getElementById('toast').textContent;
+    expect(t).toContain('ch.tex');
+    expect(t).toContain('CRLF');
+    restore();
+  });
+
+  it('says there is nothing to align when every file is consistent', async () => {
+    state.doc = DOC;
+    state.project = 'p1';
+    const {sends, restore} = stubServer({}, {'/align-line-endings': {
+      changed: [], doc: DOC}});
+    await w.alignEol();
+    expect(sends[0].url).toContain('/align-line-endings');
+    expect(doc.getElementById('toast').textContent).toContain('consistent');
+    restore();
   });
 });

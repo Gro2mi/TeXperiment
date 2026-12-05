@@ -328,6 +328,62 @@ def test_op_move_keeps_crlf_pairs_together(tmp_path):
     assert read_bytes_of(store, 'main.tex') == before
 
 
+# -- aligning a file's line endings ------------------------------------------------
+
+@pytest.mark.parametrize('majority', ['crlf', 'lf'])
+def test_op_align_line_endings_rewrites_a_mixed_file_to_its_majority(
+        demo_project, majority):
+    """One stray break of the other kind, the way the pre-#25/#8 bugs left
+    them, becomes the file's convention again — byte for byte what the
+    consistent file was; the other files are not touched; one undo puts the
+    mixed bytes back."""
+    set_line_endings(demo_project, majority)
+    store = Store(demo_project / 'main.tex')
+    rel = 'chapters/ch1.tex'
+    p = demo_project / rel
+    consistent = read_bytes_of(store, rel)
+    text, _ = read_text_preserve(p)
+    if majority == 'crlf':
+        mixed = text.replace('\r\n', '\n', 1)          # one LF among CRLFs
+        eol = '\r\n'
+    else:
+        i = text.index('\n')
+        mixed = text[:i] + '\r\n' + text[i + 1:]       # one CRLF among LFs
+        eol = '\n'
+    p.write_bytes(mixed.encode('utf-8'))
+    store = Store(demo_project / 'main.tex')
+    others = {f['path']: read_bytes_of(store, f['path'])
+              for f in store.doc['files'] if f['path'] != rel}
+    assert read_bytes_of(store, rel) != consistent
+
+    changed = store.op_align_line_endings()
+
+    assert changed == [{'path': rel, 'eol': eol}]
+    assert read_bytes_of(store, rel) == consistent
+    assert_doc_consistent(store)
+    for f in store.doc['files']:
+        if f['path'] != rel:
+            assert read_bytes_of(store, f['path']) == others[f['path']]
+    # idempotent: nothing left to change
+    assert store.op_align_line_endings() == []
+    # one history entry for the whole command: one undo brings the mixed
+    # bytes back, one redo aligns again
+    store.op_undo()
+    assert read_bytes_of(store, rel) == mixed.encode('utf-8')
+    store.op_redo()
+    assert read_bytes_of(store, rel) == consistent
+
+
+def test_op_align_line_endings_leaves_consistent_files_alone(demo_project):
+    set_line_endings(demo_project, 'crlf')
+    store = Store(demo_project / 'main.tex')
+    before = {f['path']: read_bytes_of(store, f['path'])
+              for f in store.doc['files']}
+    assert store.op_align_line_endings() == []
+    assert {f['path']: read_bytes_of(store, f['path'])
+            for f in store.doc['files']} == before
+
+
 # -- individual ops ---------------------------------------------------------------------
 
 def test_op_save_changes_disk_bytes(demo_project):

@@ -2872,6 +2872,28 @@ function commitDirtyRawFiles(exceptPath) {
   }
 }
 
+// the toolbar command: rewrite every file in its own line-ending
+// convention (the server aligns; a consistent file is not touched)
+async function alignEol() {
+  if (state.edit) closeEditor();
+  if (state.inlineEdit) commitInlineEdit();
+  commitDirtyRawFiles();      // the rewrite must not clobber an unsaved buffer
+  try {
+    const res = await ppost('/align-line-endings');
+    applyDoc(res.doc);
+    const changed = res.changed || [];
+    if (changed.length) {
+      toast('Line endings aligned: ' + changed.map(c =>
+        `${c.path} now ${c.eol === '\r\n' ? 'CRLF' : 'LF'}`).join(', '));
+      refreshGitSoon();       // the files changed on disk — new git marks
+    } else {
+      toast('Every file already uses consistent line endings.');
+    }
+  } catch (e) {
+    toast('Aligning the line endings failed: ' + e.message, e);
+  }
+}
+
 // keep-alive across re-renders: capture each tracked file's per-segment
 // texts and the caret, restore them into the rebuilt segments
 function harvestRawKeep() {
@@ -8023,6 +8045,7 @@ document.addEventListener('click', e => {
   // listener was not attached yet
   $('#undobtn').addEventListener('click', doUndo);
   $('#redobtn').addEventListener('click', doRedo);
+  $('#eolbtn').addEventListener('click', alignEol);
   $('#themebtn').addEventListener('click', () =>
     applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
   applyTheme(localStorage.getItem('theme') || 'dark');

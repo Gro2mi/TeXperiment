@@ -255,6 +255,46 @@ def test_raw_file_errors(client, demo_project):
                  json={'path': 'notes.txt', 'source': 'y'}).status_code == 400
 
 
+@pytest.mark.parametrize('majority', ['crlf', 'lf'])
+def test_align_line_endings_route(client, majority):
+    """POST /align-line-endings rewrites a mixed file to its majority
+    convention over HTTP, names it in `changed`, and changes nothing when
+    every file is consistent."""
+    c, pid, demo = client
+    rel = 'chapters/ch1.tex'
+    p = demo / rel
+    lf = p.read_bytes().replace(b'\r\n', b'\n')
+    assert lf.count(b'\n') >= 6
+    if majority == 'lf':
+        mixed = lf.replace(b'\n', b'\r\n', 2)          # two CRLF, the rest LF
+        eol = '\n'
+    else:
+        mixed = lf.replace(b'\n', b'\r\n')             # all CRLF...
+        i = mixed.rindex(b'\r\n')
+        mixed = mixed[:i] + b'\n' + mixed[i + 2:]      # ...one LF among them
+        eol = '\r\n'
+    p.write_bytes(mixed)
+    others = {f: (demo / f).read_bytes()
+              for f in ('main.tex', 'chapters/ch2.tex')}
+
+    r = c.post(f'/api/project/{pid}/align-line-endings')
+    assert r.status_code == 200
+    assert r.json()['changed'] == [{'path': rel, 'eol': eol}]
+    after = p.read_bytes()
+    assert after == lf.replace(b'\n', eol.encode())    # one convention only
+    if majority == 'lf':
+        assert b'\r' not in after
+    else:
+        assert after.replace(b'\r\n', b'').count(b'\n') == 0
+    for f, data in others.items():
+        assert (demo / f).read_bytes() == data         # untouched
+
+    r2 = c.post(f'/api/project/{pid}/align-line-endings')
+    assert r2.status_code == 200
+    assert r2.json()['changed'] == []
+    assert p.read_bytes() == after
+
+
 # -- history / undo / redo --------------------------------------------------------
 
 def test_undo_redo_over_http(client, demo_project):

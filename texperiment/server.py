@@ -594,6 +594,30 @@ class Store:
             self._check_rel(rel, must_be_tex=True)
             self._write_and_rebuild(rel, source, 'raw file edit')
 
+    def op_align_line_endings(self):
+        """Rewrite every document file in its own line-ending convention —
+        the kind of break it has more of. A consistent file is not touched;
+        a mixed one (a stray break of the other kind, as the pre-#25/#8
+        bugs left behind) comes back byte for byte what the consistent file
+        was. Returns what changed: [{path, eol}]."""
+        with self.lock:
+            changed, before, after = [], {}, {}
+            for fentry in self.doc['files']:
+                rel = fentry['path']
+                text, enc = self._read(rel)
+                eol = line_endings(text)
+                new_text = to_line_endings(text, eol)
+                if new_text != text:
+                    changed.append({'path': rel, 'eol': eol})
+                    before[rel] = (text, enc)
+                    after[rel] = (new_text, enc)
+            if changed:
+                for rel, (new_text, enc) in after.items():
+                    self.fs.write(self.root / rel, new_text, enc)
+                self.rebuild()
+                self._record('align line endings', before, after)
+            return changed
+
 
 class Project:
     def __init__(self, main_tex):
@@ -1009,6 +1033,12 @@ def create_app(initial_mains=(), port=8080, proof_engine=None, engine='auto'):
     def put_file(pid: str, body: FileBody):
         _run(get_project(pid).store.raw_put, body.path, body.source)
         return {'ok': True, 'doc': get_project(pid).store.doc}
+
+    @app.post('/api/project/{pid}/align-line-endings')
+    def align_line_endings(pid: str):
+        proj = get_project(pid)
+        changed = _run(proj.store.op_align_line_endings)
+        return {'ok': True, 'changed': changed, 'doc': proj.store.doc}
 
     # -- git integration --------------------------------------------------------
     def _git_status_payload(proj):
