@@ -219,7 +219,7 @@ real `python -m texperiment` server spawned on a free port with a throwaway
 git-initialized copy of `demo/` (repo-local identity — the isolated HOME
 has no gitconfig, so the app's own commits would fail without it) and an
 isolated HOME (the spawned app never touches the real `~/.texperiment`).
-24 tests in four groups:
+50 tests in five groups:
 
 **Core loop**: render + WS connect; raw-column edit → disk; git panel
 reports the change; undo byte-for-byte; the select-all regression
@@ -253,6 +253,12 @@ across reloads; git stage → unstage → commit cycle verified via
 hasText would also match `⇤ Unstage`); per-block stage ＋/－ toggling
 verified via `git diff --cached`; the diff modal opens and closes.
 
+**Line endings (register #25)**: the CRLF smoke tests rewrite a
+chapter to CRLF themselves (`withCrlfChapterOne`) and restore it — the
+demo is LF on the Linux runner — and compare the file on disk byte for
+byte with what was typed, in CRLF. Block ids follow the content: a test
+that saves into a block looks the block up again before it goes on.
+
 Determinism rules (each earned in CI):
 - route stubs go in **before `page.goto`** — the proofreading auto-check
   fires during load and routes only intercept later requests
@@ -266,6 +272,12 @@ Determinism rules (each earned in CI):
   swallowed by the block-selection click handler (probe-verified)
 - app-globals assertions use string-form `waitForFunction` (eslint
   no-undef inside evaluate callbacks)
+- a retry runs in a **new worker**: `beforeAll` starts a fresh server on a
+  fresh copy of the demo. A test that fails first and passes on retry has
+  not been checked against what earlier tests left behind (an edited
+  block stays edited) nor against a long-lived worker (MathLive not yet
+  registered when an equation's editor opens) — build on the file as it
+  is, and reproduce with the earlier test and `--retries=0`
 
 The block-level editors were deliberately *not* driven by dblclick: that
 exposed real client-side races (register #13/#14). The suite fails fast
@@ -586,11 +598,52 @@ surrounding code — entries move out when fixed:
     The `.bib` and figure watchers keep the filter (their callbacks are
     cheap refreshes). Pinned in `test_api.py`
     (`test_external_change_right_after_an_own_write_is_reloaded`).
-25. Open (raw column, line endings): Enter in a raw segment inserts `\n`
-    whatever the file's line endings are (the inline editor follows the
-    block's own convention since #18). A typed break in a CRLF file
-    therefore leaves a mixed file; everything else in the file is
-    preserved since #21. Not fixed.
+25. **Fixed** (line-endings pass): the app made line breaks in its own
+    convention instead of the file's. Enter in a raw segment inserted
+    `\n`; a multi-line paste there went through the editing command,
+    which turns breaks into `<div>`s the segment's `textContent` drops
+    (the lines came back joined); completion templates carried `\n`;
+    and every editor backed by a `<textarea>` (block, section, equation,
+    grid, raw file) handed its text back with every break as LF —
+    Chromium normalizes a textarea's value — so opening the raw file
+    editor and clicking Save rewrote a whole CRLF file to LF without a
+    keystroke, and the block editors lost the block-final `\r` besides (a
+    CRLF block's source ends in a lone `\r` whose `\n` sits in the gap
+    after it, #21): the textarea showed an empty last line. The table and
+    list quick edits joined with `\n`, `reflowLongLines` broke long lines
+    with `\n`, insert templates and the server's `op_insert` put `\n`
+    into any file, and the inline editor followed the block's own
+    convention only — a one-line block in a CRLF file fell through to
+    LF. Measured in Chromium 159 with probes: a text node of only `\n`
+    in a `white-space: normal` contenteditable is rewritten into NBSP by
+    the next typed character and a `\r\n` one into a stray CR, so the
+    inline editor lost every typed Enter at the next keystroke (the raw
+    column, `pre-wrap`, keeps its break). Fix: a convention layer on the
+    client (`eolOf`, `toEol`, `fileEol`, `blockEol`) — a new break takes
+    the convention of the edited text, else its file's, else the
+    document's, else LF — and every producer goes through it; textareas
+    give their text back through `withOriginalEol` (a line alignment:
+    the lines still there keep their own ending, new ones get the
+    file's; above four million cells the alignment is skipped and every
+    line gets the file's convention) with the block-final `\r` stripped
+    while editing and put back on commit; the inline editor carries a
+    typed break as U+2028 (`CE_BREAK`) until the read-back writes it as
+    the block does — in whatever node it sits, a raw span included: the
+    first version translated plain spans only and wrote the carrier
+    itself into the file, which the completion smoke test caught — and
+    flattens a pasted break to the space it displays as; `op_insert`
+    takes the file's convention for the blank line and the new block and
+    completes the reference block's lone `\r`. An untouched file is
+    byte-identical through every editor, and a consistent file stays
+    consistent through every edit. Pinned in
+    `tests/web/line-endings.test.js` (39 tests, 36 red on the old client),
+    `tests/web/ce-source-from-dom.test.js` (four of 30),
+    `test_store_ops.py` (`test_op_insert_takes_the_files_line_endings`,
+    red for a CRLF file) and nine smoke tests, red on the old code in a
+    real browser. Not changed: a file
+    that is already mixed stays as it is — new breaks in it take the
+    majority convention — the app does not rewrite what the user did not
+    edit.
 26. **Fixed** (CI run #24 on `e34a44c`, 2026-12-04): three of the four
     jobs failed on a dependency released that day, without a change in
     this repository. CI installs `requirements.txt` unpinned on every
@@ -661,3 +714,16 @@ surrounding code — entries move out when fixed:
     as it is: which bytes git would store for a file that is already
     mixed — the rule goes by each file's majority convention, which is
     what `git add` does for a consistent file.
+28. Open (equation editor): the body of an equation is trimmed and, after
+    a round trip through the visual editor, written back as MathLive
+    serializes it — the indentation of its lines is gone (`  e^{i\pi} + 1
+    = 0` becomes `e^{i\pi} + 1 = 0`), also when nothing was typed. Not a
+    line-ending matter (the breaks follow the file since #25); the smoke
+    test "the equation and table editors save CRLF blocks with CRLF"
+    states the current behaviour in its expectation.
+29. Open (raw column): text that enters a raw segment by a way other than
+    typing, paste or a completion — a drop, dictation, an editing command
+    with several lines — can still create `<div>`s whose breaks
+    `textContent` drops (probe evidence only, nothing reproduced in the
+    app). Enter, multi-line paste and completions no longer go through
+    the editing command (#25).

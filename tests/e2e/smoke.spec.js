@@ -964,9 +964,8 @@ test('raw column: clicking back into a re-rendered segment keeps the typed text'
 // the watcher turns into the model. `run` gets the file as it is now. The
 // original bytes go back afterwards and the model is waited back into
 // step — a later API save against a stale model would hit the drift
-// fallback
-async function withCrlfChapterOne(run) {
-  const rel = 'chapters/ch1.tex';
+// fallback. `rel` names another chapter (default: chapter one)
+async function withCrlfChapterOne(run, rel = 'chapters/ch1.tex') {
   const original = srv.readProjectFile(rel);
   const sources = async () => JSON.stringify(
     (await currentDoc(srv)).blocks.filter(b => b.file === rel)
@@ -1048,7 +1047,447 @@ test('raw column: a save leaves a CRLF file byte-identical but for what was type
       ]);
       expect(srv.readProjectFile('chapters/ch1.tex')).toBe('X' + before);
     });
+});
+
+// ---- line endings (TESTING.md #25) ---------------------------------------
+// Every break the app makes takes the file's convention. Each of these
+// works on a CRLF copy of a demo chapter and reads the bytes back from disk.
+
+const CRLF = '\r\n';
+// every break of a CRLF text is a CRLF pair: no lone LF, no lone CR
+const allCrlf = text => !/(?<!\r)\n|\r(?!\n)/.test(text);
+const EULER = 'The Euler identity follows from the exponential series:';
+
+async function openFullEditor(page, bid) {
+  await page.evaluate(id => window.openEditor(window.blockById(id)), bid);
+  await page.locator(`.block[data-id="${bid}"] .editor`)
+    .waitFor({state: 'visible'});
+}
+
+// the save requests the page sends — for "nothing was written" assertions
+function trackSaves(page) {
+  const saved = [];
+  page.on('request', r => {
+    if (r.method() === 'POST' && /\/(section\/)?save$/.test(r.url())) {
+      saved.push(r.url());
+    }
   });
+  return saved;
+}
+
+// let the caret frame of a raw segment's mousedown land before the caret
+// is moved on purpose
+const caretFrameDone = page => page.evaluate(() => new Promise(resolve =>
+  requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+test('raw column: Enter and a multi-line paste write the file\'s line endings, in a CRLF file',
+  async ({page}) => {
+    // register #25: Enter wrote a bare LF whatever the file had. A
+    // multi-line paste went through the editing command, which turns breaks
+    // into <div>s — the segment's textContent dropped them and the lines
+    // came back joined
+    const rel = 'chapters/ch1.tex';
+    await withCrlfChapterOne(async before => {
+      await openRawColumn(page);
+      const sel = `.sbsfileseg[data-file="${rel}"]`;
+      await page.locator(sel).first().click();
+      await caretFrameDone(page);
+      await page.keyboard.press('Control+Home');
+      await page.keyboard.press('Enter');
+      await page.evaluate(f => {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', 'pasted one\npasted two\n');
+        document.querySelector(`.sbsfileseg[data-file="${f}"]`)
+          .dispatchEvent(new ClipboardEvent('paste',
+            {bubbles: true, cancelable: true, clipboardData: dt}));
+      }, rel);
+      await Promise.all([
+        page.waitForResponse(r => r.url().includes('/file') &&
+          r.request().method() === 'PUT'),
+        page.keyboard.press('Control+Enter'),
+      ]);
+      const disk = srv.readProjectFile(rel);
+      expect(disk).toBe(CRLF + 'pasted one' + CRLF + 'pasted two' + CRLF + before);
+      expect(allCrlf(disk)).toBe(true);
+    });
+  });
+
+test('raw column: a completion\'s template follows a CRLF file', async ({page}) => {
+  const BS = String.fromCharCode(92);
+  const rel = 'chapters/ch1.tex';
+  await withCrlfChapterOne(async before => {
+    await openRawColumn(page);
+    await page.locator(`.sbsfileseg[data-file="${rel}"]`).first().click();
+    await caretFrameDone(page);
+    await page.keyboard.press('Control+Home');
+    // the popup offers the environment templates while the command's
+    // letters are being typed
+    await page.keyboard.type(BS + 'begin');
+    const pop = page.locator('.acpopup');
+    await pop.waitFor({state: 'visible'});
+    await expect(pop.locator('.acitem').first()).toContainText('begin{itemize}');
+    await page.keyboard.press('Tab');
+    await Promise.all([
+      page.waitForResponse(r => r.url().includes('/file') &&
+        r.request().method() === 'PUT'),
+      page.keyboard.press('Control+Enter'),
+    ]);
+    const disk = srv.readProjectFile(rel);
+    expect(disk).toBe(BS + 'begin{itemize}' + CRLF + '  ' + BS + 'item ' +
+      CRLF + BS + 'end{itemize}' + before);
+    expect(allCrlf(disk)).toBe(true);
+  });
+});
+
+test('the block and section editors keep a CRLF chapter CRLF', async ({page}) => {
+  // a <textarea> hands its text back with every break as LF: opened and
+  // saved, a CRLF block came back all-LF — even when nothing was typed
+  const rel = 'chapters/ch1.tex';
+  await withCrlfChapterOne(async before => {
+    await stubProof(page);
+    await page.goto(srv.baseUrl);
+    await settleForEditing(page);
+    await exitSbsMode(page);
+    const doc = await currentDoc(srv);
+    const para = doc.blocks.find(b => b.file === rel &&
+      b.type === 'paragraph' && b.source.startsWith(EULER));
+    expect(para, 'target paragraph exists').toBeDefined();
+    const saved = trackSaves(page);
+    const editor = page.locator(`.block[data-id="${para.id}"] .editor`);
+    const ta = editor.locator('textarea');
+
+    // opened and saved untouched: nothing is written
+    await openFullEditor(page, para.id);
+    expect(await ta.inputValue()).toBe(EULER);   // no empty last line
+    await ta.press('Control+Enter');
+    await editor.waitFor({state: 'detached'});
+    await page.waitForTimeout(300);
+    expect(saved).toEqual([]);
+    expect(srv.readProjectFile(rel)).toBe(before);
+
+    // a line typed after it is saved with CRLF
+    await openFullEditor(page, para.id);
+    await ta.press('End');
+    await ta.press('Enter');
+    await ta.type('Typed in the block editor');
+    await Promise.all([
+      page.waitForResponse(r => r.url().includes('/save') &&
+        r.request().method() === 'POST'),
+      ta.press('Control+Enter'),
+    ]);
+    const typed = 'Typed in the block editor';
+    const afterBlock = srv.readProjectFile(rel);
+    expect(afterBlock).toBe(before.replace(EULER, EULER + CRLF + typed));
+    expect(allCrlf(afterBlock)).toBe(true);
+
+    // the whole section: untouched it writes nothing, a line typed at its
+    // start is saved with CRLF in front of the heading. Block ids follow
+    // the content, so the saved paragraph is a new block to the page
+    const doc2 = await currentDoc(srv);
+    const typedId = doc2.blocks.find(b => b.file === rel && b.type === 'paragraph' &&
+      b.source.startsWith(EULER)).id;
+    const editor2 = page.locator(`.block[data-id="${typedId}"] .editor`);
+    const ta2 = editor2.locator('textarea');
+    const openSection = async () => {
+      await page.locator(`.block[data-id="${typedId}"]`).waitFor({state: 'attached'});
+      await openFullEditor(page, typedId);
+      await page.evaluate(id =>
+        window.expandEditorToSection(window.blockById(id)), typedId);
+      await editor2.locator('button', {hasText: 'Save section'})
+        .waitFor({state: 'visible'});
+    };
+    await openSection();
+    await ta2.press('Control+Enter');
+    await editor2.waitFor({state: 'detached'});
+    expect(saved.length).toBe(1);               // the block save above only
+    expect(srv.readProjectFile(rel)).toBe(afterBlock);
+    await openSection();
+    await ta2.press('Control+Home');
+    await ta2.type('Typed at the section start');
+    await ta2.press('Enter');
+    await Promise.all([
+      page.waitForResponse(r => r.url().includes('/section/save')),
+      ta2.press('Control+Enter'),
+    ]);
+    const disk = srv.readProjectFile(rel);
+    const heading = String.fromCharCode(92) + 'subsection{A display formula}';
+    expect(disk).toBe(afterBlock.replace(heading,
+      'Typed at the section start' + CRLF + heading));
+    expect(allCrlf(disk)).toBe(true);
+  });
+});
+
+test('the equation and table editors save CRLF blocks with CRLF', async ({page}) => {
+  const BS = String.fromCharCode(92);
+  const BEGIN = BS + 'begin{equation}';
+  const END = BS + 'end{equation}';
+  await withCrlfChapterOne(async before => {
+    await stubProof(page);
+    await page.goto(srv.baseUrl);
+    await settleForEditing(page);
+    await exitSbsMode(page);
+    // an equation opens in MathLive's visual editor only once that has
+    // registered; until then it gets the plain source editor, and an
+    // untouched save from that one writes nothing — so wait for it
+    await page.waitForFunction(
+      () => !!(window.customElements && customElements.get('math-field')),
+      null, {timeout: 20000});
+    const doc = await currentDoc(srv);
+    const eq = doc.blocks.find(b => b.file === 'chapters/ch1.tex' &&
+      b.type === 'math' && b.source.startsWith(BEGIN));
+    expect(eq, 'the demo has an equation').toBeDefined();
+    // built on what the equation says now — an earlier test may have
+    // edited it ("the math editor saves edited LaTeX") and left it so
+    const typed = eq.source.slice(BEGIN.length, eq.source.length - END.length)
+      .trim() + ' + 1';
+    await openFullEditor(page, eq.id);
+    const editor = page.locator(`.block[data-id="${eq.id}"] .editor`);
+    const toggle = editor.locator('button', {hasText: 'LaTeX source'});
+    await toggle.waitFor({state: 'visible'});
+    await toggle.click();
+    await editor.locator('textarea').fill(typed);
+    await Promise.all([
+      page.waitForResponse(r => r.url().includes('/save') &&
+        r.request().method() === 'POST'),
+      editor.locator('button', {hasText: 'Save'}).click(),
+    ]);
+    // the equation's lines keep the file's CRLF; the indentation the file
+    // had is not written back — the editor serializes the body itself
+    // (register #28)
+    const disk = srv.readProjectFile('chapters/ch1.tex');
+    expect(disk).toBe(before.replace(eq.source, BEGIN + CRLF + typed + CRLF + END));
+    expect(allCrlf(disk)).toBe(true);
+  });
+  // the grid editor of chapter two's plain table
+  await withCrlfChapterOne(async before => {
+    const rel = 'chapters/ch2.tex';
+    const doc = await currentDoc(srv);
+    const table = doc.blocks.find(b => b.file === rel && b.type === 'table' &&
+      b.source.startsWith(BS + 'begin{tabular}{ll}'));
+    expect(table, 'the demo has a plain table').toBeDefined();
+    await openFullEditor(page, table.id);
+    const cell = page.locator(`.block[data-id="${table.id}"] .editor td textarea`)
+      .first();
+    await cell.fill('TYPEDCELL');
+    await Promise.all([
+      page.waitForResponse(r => r.url().includes('/save') &&
+        r.request().method() === 'POST'),
+      page.locator('.block.editing button.edbtn.primary', {hasText: 'Save'})
+        .click(),
+    ]);
+    await page.locator('.block.editing .editor')
+      .waitFor({state: 'detached', timeout: 8000});
+    const after = await currentDoc(srv);
+    const saved = after.blocks.find(b => b.file === rel &&
+      b.source.startsWith(BS + 'begin{tabular}{ll}'));
+    expect(saved.source).toContain('TYPEDCELL');
+    // an environment block ends at its \end line without the lone \r a
+    // paragraph ends in — the break after it belongs to the gap. The
+    // table's lines end in CRLF and the bytes around it are untouched
+    const begin = BS + 'begin{tabular}{ll}';
+    const end = BS + 'end{tabular}';
+    const head = before.slice(0, before.indexOf(begin));
+    const tail = before.slice(
+      before.indexOf(end, before.indexOf(begin)) + end.length);
+    const disk = srv.readProjectFile(rel);
+    expect(disk.startsWith(head)).toBe(true);
+    expect(disk.endsWith(tail)).toBe(true);
+    const tableText = disk.slice(head.length, disk.length - tail.length);
+    expect(tableText.startsWith(begin)).toBe(true);
+    expect(tableText.endsWith(end)).toBe(true);
+    expect(allCrlf(tableText)).toBe(true);
+    expect(saved.source).toBe(tableText);
+  }, 'chapters/ch2.tex');
+});
+
+test('the raw file editor leaves an untouched CRLF file alone and saves what is typed with CRLF',
+  async ({page}) => {
+    // a <textarea> hands its text back with every break as LF: opened in
+    // the sidebar's raw editor and saved, a CRLF file came back all-LF
+    // even when nothing was typed
+    const rel = 'chapters/ch1.tex';
+    await withCrlfChapterOne(async before => {
+      await stubProof(page);
+      await page.goto(srv.baseUrl);
+      await settleForEditing(page);
+      const puts = [];
+      page.on('request', r => {
+        if (r.method() === 'PUT' && r.url().includes('/file')) puts.push(r.url());
+      });
+      const overlay = page.locator('#rawoverlay');
+      const open = async () => {
+        await page.evaluate(f => window.openRaw(f), rel);
+        await overlay.waitFor({state: 'visible'});
+      };
+      await open();
+      await overlay.locator('button', {hasText: 'Save file'}).click();
+      await overlay.waitFor({state: 'detached'});
+      await page.waitForTimeout(300);
+      expect(puts).toEqual([]);
+      expect(srv.readProjectFile(rel)).toBe(before);
+
+      await open();
+      const ta = overlay.locator('textarea');
+      await ta.press('Control+Home');
+      await ta.type('Typed in the raw file editor');
+      await ta.press('Enter');
+      await Promise.all([
+        page.waitForResponse(r => r.url().includes('/file') &&
+          r.request().method() === 'PUT'),
+        overlay.locator('button', {hasText: 'Save file'}).click(),
+      ]);
+      const disk = srv.readProjectFile(rel);
+      expect(disk).toBe('Typed in the raw file editor' + CRLF + before);
+      expect(allCrlf(disk)).toBe(true);
+    });
+  });
+
+test('a block inserted through the ＋ menu follows a CRLF file', async ({page}) => {
+  // the template's own lines and the blank line the server puts in front
+  // of it were LF whatever the file had
+  const rel = 'chapters/ch1.tex';
+  const BS = String.fromCharCode(92);
+  await withCrlfChapterOne(async before => {
+    await stubProof(page);
+    await page.goto(srv.baseUrl);
+    await settleForEditing(page);
+    await exitSbsMode(page);
+    const doc = await currentDoc(srv);
+    const para = doc.blocks.find(b => b.file === rel &&
+      b.type === 'paragraph' && b.source.startsWith(EULER));
+    expect(para, 'target paragraph exists').toBeDefined();
+    const line = page.locator(`.block[data-id="${para.id}"]`).locator(
+      'xpath=following-sibling::div[contains(@class,"insertline")][1]');
+    await line.hover();
+    await line.locator('span.insertbtn').click();
+    const [resp] = await Promise.all([
+      page.waitForResponse(r => r.url().includes('/block/insert') &&
+        r.request().method() === 'POST'),
+      page.locator('#insertmenu button', {hasText: 'Itemized list'}).click(),
+    ]);
+    expect(resp.status()).toBe(200);
+    await page.locator('.block.editing .editor')
+      .waitFor({state: 'visible', timeout: 8000});
+    await page.keyboard.press('Escape');       // close the fresh block's editor
+    const template = BS + 'begin{itemize}' + CRLF + '  ' + BS + 'item First point' +
+      CRLF + '  ' + BS + 'item Second point' + CRLF + BS + 'end{itemize}';
+    const disk = srv.readProjectFile(rel);
+    expect(disk).toBe(before.replace(EULER, EULER + CRLF + CRLF + template));
+    expect(allCrlf(disk)).toBe(true);
+  });
+});
+
+test('inline editor: Enter in a one-line block keeps a CRLF file CRLF',
+  async ({page}) => {
+    // register #18 made a typed break follow the block's own convention —
+    // a block without any break fell through to a bare LF
+    const rel = 'chapters/ch1.tex';
+    await withCrlfChapterOne(async before => {
+      await stubProof(page);
+      await page.goto(srv.baseUrl);
+      const doc = await currentDoc(srv);
+      const para = doc.blocks.find(b => b.file === rel &&
+        b.type === 'paragraph' && b.source.startsWith(EULER));
+      expect(para, 'target paragraph exists').toBeDefined();
+      const block = page.locator(`.block[data-id="${para.id}"]`);
+      await settleForEditing(page);
+      await block.dblclick();
+      const ce = block.locator('.inline-ce');
+      await ce.waitFor({state: 'visible'});
+      // the very start of the text: plain territory (register #13)
+      await ce.click({position: {x: 8, y: 12}});
+      await page.waitForTimeout(250);   // caret-tracker rebuild settles
+      await page.keyboard.press('End');
+      await page.keyboard.press('Enter');
+      await page.keyboard.type('Typed after Enter');
+      await Promise.all([
+        page.waitForResponse(r => r.url().includes('/save') &&
+          r.request().method() === 'POST'),
+        page.keyboard.press('Control+Enter'),
+      ]);
+      await ce.waitFor({state: 'detached'});
+      const disk = srv.readProjectFile(rel);
+      expect(disk).toBe(before.replace(EULER,
+        EULER + CRLF + 'Typed after Enter'));
+      expect(allCrlf(disk)).toBe(true);
+    });
+  });
+
+test('inline editor: a completion\'s template follows a CRLF file', async ({page}) => {
+  const BS = String.fromCharCode(92);
+  const rel = 'chapters/ch1.tex';
+  await withCrlfChapterOne(async before => {
+    await stubProof(page);
+    await page.goto(srv.baseUrl);
+    const doc = await currentDoc(srv);
+    const para = doc.blocks.find(b => b.file === rel &&
+      b.type === 'paragraph' && b.source.startsWith(EULER));
+    expect(para, 'target paragraph exists').toBeDefined();
+    const block = page.locator(`.block[data-id="${para.id}"]`);
+    await settleForEditing(page);
+    await block.dblclick();
+    const ce = block.locator('.inline-ce');
+    await ce.waitFor({state: 'visible'});
+    await ce.click({position: {x: 8, y: 12}});
+    await page.waitForTimeout(250);
+    await page.keyboard.press('Control+Home');   // before the first letter
+    await page.keyboard.type(BS + 'begin');
+    const pop = page.locator('.acpopup');
+    await pop.waitFor({state: 'visible'});
+    await expect(pop.locator('.acitem').first()).toContainText('begin{itemize}');
+    await page.keyboard.press('Tab');
+    await Promise.all([
+      page.waitForResponse(r => r.url().includes('/save') &&
+        r.request().method() === 'POST'),
+      page.keyboard.press('Control+Enter'),
+    ]);
+    await ce.waitFor({state: 'detached'});
+    const template = BS + 'begin{itemize}' + CRLF + '  ' + BS + 'item ' +
+      CRLF + BS + 'end{itemize}';
+    const disk = srv.readProjectFile(rel);
+    expect(disk).toBe(before.replace(EULER, template + EULER));
+    expect(allCrlf(disk)).toBe(true);
+  });
+});
+
+test('inline editor: a multi-line paste keeps its words apart', async ({page}) => {
+  // the inline editor shows a line break as a space, so a pasted one is a
+  // space. The editing command turned the breaks into <div>s instead, and
+  // the read-back dropped them: the last word of a line was glued to the
+  // first word of the next
+  const rel = 'chapters/ch1.tex';
+  await withCrlfChapterOne(async before => {
+    await stubProof(page);
+    await page.goto(srv.baseUrl);
+    const doc = await currentDoc(srv);
+    const para = doc.blocks.find(b => b.file === rel &&
+      b.type === 'paragraph' && b.source.startsWith(EULER));
+    expect(para, 'target paragraph exists').toBeDefined();
+    const block = page.locator(`.block[data-id="${para.id}"]`);
+    await settleForEditing(page);
+    await block.dblclick();
+    const ce = block.locator('.inline-ce');
+    await ce.waitFor({state: 'visible'});
+    await ce.click({position: {x: 8, y: 12}});
+    await page.waitForTimeout(250);
+    await page.keyboard.press('Control+Home');   // before the first letter
+    await page.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', 'pasted one\npasted two\n');
+      document.querySelector('.inline-ce').dispatchEvent(new ClipboardEvent(
+        'paste', {bubbles: true, cancelable: true, clipboardData: dt}));
+    });
+    await Promise.all([
+      page.waitForResponse(r => r.url().includes('/save') &&
+        r.request().method() === 'POST'),
+      page.keyboard.press('Control+Enter'),
+    ]);
+    await ce.waitFor({state: 'detached'});
+    const disk = srv.readProjectFile(rel);
+    expect(disk).toBe(before.replace(EULER, 'pasted one pasted two ' + EULER));
+    expect(allCrlf(disk)).toBe(true);
+  });
+});
 
 test('inline editor: an open editor survives an unguarded re-render', async ({page}) => {
   // git-panel view toggles and the proof-language select re-render through

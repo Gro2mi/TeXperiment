@@ -216,12 +216,54 @@ describe('CRLF sources keep their line endings through the editor', () => {
   });
 
   it('a break the user types inside a CRLF span keeps the CRLF bytes', () => {
-    // Enter inserts the block's own convention (a \r\n text node here);
-    // the typed break replaces the pair's unit instead of doubling it
-    const ref = open('alpha\r\nbeta gamma.');
+    // Enter inserts CE_BREAK, the carrier of a typed break — a raw \r\n in
+    // a text node is rewritten by the browser's editing commands at the
+    // next keystroke (TESTING.md #25). The typed break replaces the pair's
+    // unit instead of doubling it, and the read-back writes it as the
+    // block's convention
+    const CE_BREAK = w.eval('CE_BREAK');
+    const ref = {...open('alpha\r\nbeta gamma.'),
+      block: {file: 'ch.tex', source: 'alpha\r\nbeta gamma.'}};
     const sp = ref.ec.querySelector('[data-s0]');
-    sp.firstChild.nodeValue = 'alpha\r\n  beta gamma.';
-    expect(w.ceSourceFromDom(ref)).toBe('alpha\r\n beta gamma.');
+    sp.firstChild.nodeValue = 'alpha' + CE_BREAK + ' beta gamma.';
+    // one break where the source had one: the typed break replaced the
+    // pair's unit, and nothing else changed
+    expect(w.ceSourceFromDom(ref)).toBe('alpha\r\nbeta gamma.');
+  });
+
+  it('a carrier break is written as LF when nothing says otherwise', () => {
+    const CE_BREAK = w.eval('CE_BREAK');
+    const ref = open('alpha beta gamma.');
+    ref.ec.querySelector('[data-s0]').firstChild.nodeValue =
+      'alpha' + CE_BREAK + 'beta gamma.';
+    expect(w.ceSourceFromDom(ref)).toBe('alpha\nbeta gamma.');
+  });
+
+  it('a carrier break inside a raw span is written as the block does', () => {
+    // text typed after a backslash becomes a raw span, and a completion's
+    // template is inserted right into it. The read-back took a raw span
+    // literally and wrote the U+2028 itself into the file (seen in a real
+    // browser: the itemize template came out with carriers for breaks)
+    const CE_BREAK = w.eval('CE_BREAK');
+    const ec = doc.createElement('div');
+    const ref = {ec, block: {file: 'ch.tex', source: 'x\r\ny'}};
+    ec.append(span('plain', '', ''));
+    ec.append(span('raw', '\\The ',
+      '\\begin{itemize}' + CE_BREAK + '  \\item ' + CE_BREAK +
+      '\\end{itemize}The '));
+    ec.append(span('plain', 'Euler identity.', 'Euler identity.'));
+    expect(w.ceSourceFromDom(ref))
+      .toBe('\\begin{itemize}\r\n  \\item \r\n\\end{itemize}The Euler identity.');
+  });
+
+  it('a carrier break in a bare text node is written as the block does', () => {
+    // select-all + type leaves one plain text node; Enter puts the carrier
+    // into it
+    const CE_BREAK = w.eval('CE_BREAK');
+    const ec = doc.createElement('div');
+    const ref = {ec, block: {file: 'ch.tex', source: 'x\r\ny'}};
+    ec.append(doc.createTextNode('first' + CE_BREAK + 'second'));
+    expect(w.ceSourceFromDom(ref)).toBe('first\r\nsecond');
   });
 
   it('a raw fragment contributes its literal text, CR bytes included', () => {

@@ -25,7 +25,13 @@ from .gitops import GitError
 from .parser import parse_file
 from .proof import ProofError
 from .resolver import read_text_preserve, resolve_files
-from .storage import ConflictError, FileStore, patch
+from .storage import (
+    ConflictError,
+    FileStore,
+    line_endings,
+    patch,
+    to_line_endings,
+)
 from .version import __version__
 
 
@@ -487,10 +493,25 @@ class Store:
             if b['type'] in NON_EDITABLE:
                 raise ValueError(f'cannot insert after a {b["type"]} block')
             text, _ = self._read(b['file'])
-            nt = text[:b['end']] + '\n\n' + source + text[b['end']:]
+            # The blank line in front of the new block and the new block's
+            # own breaks take the file's convention, so a CRLF file stays
+            # CRLF (TESTING.md #25). A CRLF block ends in a lone \r whose \n
+            # sits in the gap after it (TESTING.md #21): that break is
+            # completed here, and the new block's last line is left the same
+            # way when a \n follows it.
+            eol = line_endings(text)
+            head, tail = text[:b['end']], text[b['end']:]
+            cr = '\r' if head.endswith('\r') else ''
+            new_src = to_line_endings(source, eol)
+            tail_cr = cr if tail.startswith('\n') else ''
+            nt = (head[:len(head) - len(cr)] + eol * 2 + new_src + tail_cr
+                  + tail)
             self._write_and_rebuild(b['file'], nt, 'insert block')
+            # the parser hands the new block the trailing \r as part of its
+            # source when a \n follows it
             for x in self.doc['blocks']:
-                if x['file'] == b['file'] and x['source'] == source:
+                if x['file'] == b['file'] and \
+                        x['source'] in (new_src, new_src + tail_cr):
                     return x['id']
             return None
 

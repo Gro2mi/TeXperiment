@@ -10,6 +10,7 @@ Regenerate goldens deliberately after an intended behavior change:
     TEXPERIMENT_UPDATE_GOLDEN=1 python -m pytest tests/integration
 """
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -251,7 +252,8 @@ def test_op_insert_single_block_returns_id(demo_project):
     new_id = store.op_insert(b['id'], 'Inserted single paragraph.')
     assert new_id
     nb = store._block(new_id)
-    assert nb['source'] == 'Inserted single paragraph.'
+    # on a CRLF checkout the block ends in the \r that closes its last line
+    assert nb['source'].rstrip('\r') == 'Inserted single paragraph.'
     assert nb['type'] == 'paragraph'
 
 
@@ -267,6 +269,55 @@ def test_op_insert_multi_block_returns_none_but_inserts(demo_project):
              and (x.get('meta') or {}).get('title') == 'Fresh']
     assert len(heads) == 1
     assert find_block(store, 'Fresh body.', file='chapters/ch2.tex')
+
+
+@pytest.mark.parametrize('endings', ['crlf', 'lf', 'mixed'])
+def test_op_insert_takes_the_files_line_endings(demo_project, endings):
+    """The server makes line endings of its own here: the blank line in
+    front of the inserted block, and the new block's own breaks. Both were
+    literal LF, so in a CRLF file every inserted block left LF breaks
+    behind (TESTING.md #25). Both take the file's convention now — the
+    kind of break the file has more of. A CRLF block ends in a lone \\r
+    whose \\n sits in the gap after it (TESTING.md #21): the insert used to
+    put its blank line between the two, leaving a stray CR; that break is
+    completed first, and the new block's last line ends the same way."""
+    set_line_endings(demo_project, endings)
+    store = Store(demo_project / 'main.tex')
+    ch2 = demo_project / 'chapters' / 'ch2.tex'
+    before, _ = read_text_preserve(ch2)
+    b = find_block(store, 'Chapter two arrives', file='chapters/ch2.tex')
+    head, tail = before[:b['end']], before[b['end']:]
+    lone_cr = '\r' if head.endswith('\r') else ''
+    # what the block's last line ends in once a \n follows it again
+    first_cr = lone_cr if tail.startswith('\n') else ''
+    crlf = before.count('\r\n')
+    eol = '\r\n' if crlf > before.count('\n') - crlf else '\n'
+    blank = eol * 2
+
+    # the source arrives with LF breaks, as the client sends it for LF files
+    source = 'Inserted paragraph.'
+    new_id = store.op_insert(b['id'], source)
+    assert new_id
+    assert store._block(new_id)['source'] == source + first_cr
+    assert_doc_consistent(store)
+
+    # a source with breaks of its own follows the file too
+    multi = 'First line of it.\nSecond line of it.'
+    store.op_insert(b['id'], multi)
+    assert_doc_consistent(store)
+
+    # the text before the block and the text after the old gap are
+    # untouched; what sits between is the two inserts, each a blank line
+    # and the source in the file's convention — and the \r that closes the
+    # block's last line, which merges into the next insert's blank line
+    after = read_text_preserve(ch2)[0]
+    kept_head = head[:len(head) - len(lone_cr)]
+    assert after.startswith(kept_head) and after.endswith(tail)
+    inserted = after[len(kept_head):len(after) - len(tail)]
+    assert inserted == (blank + multi.replace('\n', eol) + blank + source
+                        + first_cr)
+    assert not re.search(r'[\r\n]', inserted.replace(eol, '').replace('\r', '')), \
+        'the insert added breaks of one convention only'
 
 
 def test_op_delete_middle_block_swallows_trailing_separator(demo_project):

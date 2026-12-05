@@ -1203,7 +1203,9 @@ function parseTableRich(src) {
     advanced};
 }
 
-function serializeTableRich(m) {
+// `eol` joins the lines the way the block's file writes its breaks
+// (register #25)
+function serializeTableRich(m, eol = '\n') {
   const L = [];
   const pushMeta = () => {
     if (m.caption) L.push('\\caption' + (m.caption.short || '') +
@@ -1232,7 +1234,7 @@ function serializeTableRich(m) {
   if (m.caption && m.caption.pos === 'below') pushMeta();
   if (m.wrap && m.wrap.post) L.push(m.wrap.post);
   if (m.wrap) L.push('\\end{' + m.wrap.env + '}');
-  return L.join('\n');
+  return L.join(eol);
 }
 
 function parseTabular(src) {
@@ -1613,16 +1615,17 @@ function listItems(src) {
 }
 
 // rebuild a list block's source with new item texts — preserves the env
-// name, options and anything between \begin{env} and the first \item
-function rebuildListSource(src, items) {
+// name, options and anything between \begin{env} and the first \item; the
+// breaks between the items are written in `eol` (register #25)
+function rebuildListSource(src, items, eol = '\n') {
   const bm = /\s*\\begin\{([A-Za-z]+\*?)\}(?:\[[^\]]*\])?/.exec(src);
   if (!bm) return null;
   const endIdx = src.lastIndexOf('\\end{');
   if (endIdx < 0) return null;
   const pre = src.slice(0, bm[0].length);
   const post = src.slice(endIdx);
-  return pre + items.map(t => '\\item ' + t.replace(/^\s+/, '')).join('\n')
-    + '\n' + post;
+  return pre + items.map(t => '\\item ' + t.replace(/^\s+/, '')).join(eol)
+    + eol + post;
 }
 
 // ---- list quick edit: single click makes the items editable in place
@@ -1644,7 +1647,7 @@ function commitListQuick() {
   let items = listQuickItems().filter(t => t.length);
   if (!items.length) items = [''];
   listQuickRef = null;
-  const src = rebuildListSource(q.src, items);
+  const src = rebuildListSource(q.src, items, blockEol(q.block));
   if (src === null || src === q.src) { rerenderBlock(q.block); return; }
   ppost(`/block/${q.id}/save`, {source: src}).then(res => {
     applyDoc(res.doc);
@@ -2431,6 +2434,120 @@ function insertFiller(b, hidden = false) {
 }
 
 /* ------------------------------------------------------------------ */
+/* line endings                                                         */
+/* ------------------------------------------------------------------ */
+
+// Every break the app makes takes a convention — '\r\n' or '\n': that of
+// the edited text, else of its file, else of its document, else LF. Written
+// as a bare '\n' it left mixed line endings behind in every CRLF file
+// (TESTING.md #25). A CRLF block ends in a lone \r — the \n that completes
+// that break sits in the separator after it — so a lone \r is nobody's
+// convention.
+
+// '' when the text has no break, only lone \r, or a tie
+function eolOf(text) {
+  let crlf = 0, lf = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '\n') continue;
+    if (text[i - 1] === '\r') crlf++; else lf++;
+  }
+  return crlf > lf ? '\r\n' : lf > crlf ? '\n' : '';
+}
+
+// every break of a text (CRLF, a lone \r or LF) in one convention
+function toEol(text, eol) {
+  return text.replace(/\r\n|\r|\n/g, eol);
+}
+
+// a file as the model carries it: what precedes its first block, every
+// block's source and the separator the server sent. The estimate
+// sepAfterBlock falls back to is LF whatever the file has: never counted.
+function fileText(path) {
+  const doc = state.doc;
+  if (!doc) return '';
+  const f = doc.files && doc.files.find(x => x.path === path);
+  return ((f && f.lead) || '') + doc.blocks
+    .filter(b => b.file === path)
+    .map(b => b.source + (b.sep !== undefined ? b.sep : '')).join('');
+}
+
+function fileEol(path) {
+  const doc = state.doc;
+  if (!doc) return '\n';
+  const own = eolOf(fileText(path));
+  if (own) return own;
+  const all = (doc.files || []).map(f => fileText(f.path)).join('');
+  return eolOf(all) || '\n';
+}
+
+// the break a new line gets in a block
+function blockEol(b) {
+  return eolOf(b.source) || fileEol(b.file);
+}
+
+// A <textarea> hands its value back with every break as LF. Give an edited
+// text its breaks back: lines the original still has keep their own ending,
+// every other break takes `eol` — an untouched CRLF text comes back byte for
+// byte, new lines follow the file, and a mixed original keeps its stray
+// endings wherever nothing was typed. Above EOL_ALIGN_MAX line pairs the
+// alignment is skipped and every break takes `eol`.
+const EOL_ALIGN_MAX = 4e6;
+
+function withOriginalEol(text, original, eol) {
+  const next = toEol(text, '\n').split('\n');
+  const old = [];
+  let start = 0;
+  for (let i = 0; i < original.length; i++) {
+    if (original[i] !== '\n') continue;
+    const cut = original[i - 1] === '\r' ? i - 1 : i;
+    old.push({t: original.slice(start, cut), e: original.slice(cut, i + 1)});
+    start = i + 1;
+  }
+  if (start < original.length) {
+    const tail = original.slice(start);
+    const cr = tail.endsWith('\r');
+    old.push({t: cr ? tail.slice(0, -1) : tail, e: cr ? '\r' : ''});
+  }
+  const ends = new Array(next.length).fill(eol);
+  const m = old.length, n = next.length;
+  if (m && n > 1 && m * n <= EOL_ALIGN_MAX) {
+    // longest common subsequence of the line texts
+    const L = new Uint16Array((m + 1) * (n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        L[i * (n + 1) + j] = old[i].t === next[j]
+          ? L[(i + 1) * (n + 1) + j + 1] + 1
+          : Math.max(L[(i + 1) * (n + 1) + j], L[i * (n + 1) + j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < m && j < n) {
+      if (old[i].t === next[j]) { ends[j] = old[i].e || eol; i++; j++; }
+      else if (L[(i + 1) * (n + 1) + j] >= L[i * (n + 1) + j + 1]) i++;
+      else j++;
+    }
+  }
+  let out = next[0];
+  for (let k = 1; k < n; k++) out += ends[k - 1] + next[k];
+  return out;
+}
+
+// What a <textarea> shows for a block, and what it hands back. The element
+// turns every break into LF by itself; a CRLF block additionally ends in a
+// lone \r, which it would show as an empty last line and give back as a
+// real one — taken off before, put back after.
+function blockToTa(source) {
+  return toEol(source.endsWith('\r') ? source.slice(0, -1) : source, '\n');
+}
+
+// `src` is what an editor built for a block whose source was `original`:
+// textareas, the equation and table editors all build it with LF breaks
+function taToBlock(src, original, eol) {
+  const cr = original.endsWith('\r') ? '\r' : '';
+  return withOriginalEol(src, cr ? original.slice(0, -1) : original, eol) + cr;
+}
+
+/* ------------------------------------------------------------------ */
 /* side-by-side raw column: one grid row per block — the browser aligns */
 /* both cells, so segments can never overlap or drift. Segments are    */
 /* borderless and flow continuously (one visual file), each editable   */
@@ -2616,13 +2733,14 @@ function wireRawSeg(seg) {
       e.stopPropagation();
       commitRawFile(seg.dataset.file);
     } else if (e.key === 'Enter' && !popOpen) {
-      // flat text: a newline is a literal \n character, never a <div>
+      // flat text: a break is a literal character in a text node, never a
+      // <div> — in the segment's own convention, so a CRLF file stays CRLF
       e.preventDefault();
       const s = getSelection();
       if (!s.rangeCount) return;
       const r = s.getRangeAt(0);
       r.deleteContents();
-      r.insertNode(document.createTextNode(String.fromCharCode(10)));
+      r.insertNode(document.createTextNode(rawSegEol(seg)));
       s.collapseToEnd();
       seg.dispatchEvent(new Event('input', {bubbles: true}));
     }
@@ -2630,8 +2748,30 @@ function wireRawSeg(seg) {
   seg.addEventListener('paste', e => {
     e.preventDefault();
     const text = (e.clipboardData || window.clipboardData).getData('text/plain');
-    document.execCommand('insertText', false, text);
+    // the editing command turns the breaks of a multi-line paste into
+    // <div>s, which the segment's textContent drops: the lines came back
+    // joined. Such text goes in as one text node, its breaks in the
+    // segment's convention (as Enter does)
+    if (!/[\r\n]/.test(text)) {
+      document.execCommand('insertText', false, text);
+      return;
+    }
+    const s = getSelection();
+    if (!s.rangeCount) return;
+    const r = s.getRangeAt(0);
+    r.deleteContents();
+    r.insertNode(document.createTextNode(toEol(text, rawSegEol(seg))));
+    s.collapseToEnd();
+    seg.dispatchEvent(new Event('input', {bubbles: true}));
   });
+}
+
+// the convention a raw segment writes breaks in: its own (the real source,
+// never the collapsed display), else its block's file's
+function rawSegEol(seg) {
+  const b = state.doc && state.doc.blocks.find(x => x.id === seg.dataset.blockId);
+  return eolOf(seg._realSrc !== undefined ? seg._realSrc : seg.textContent) ||
+    (b ? fileEol(b.file) : '\n');
 }
 
 function commitRawFile(path) {
@@ -2816,11 +2956,13 @@ function attachRawAC(seg) {
     }
     // command templates carry a '|' caret marker (\section{|}) — strip
     // it and put the caret at that spot so typing continues inside the
-    // braces; cite/ref keys close their own brace when still open
-    const marker = it.insert.indexOf('|');
+    // braces; cite/ref keys close their own brace when still open. A
+    // template's breaks go in as the segment writes them (register #25)
+    const insert = toEol(it.insert, rawSegEol(seg));
+    const marker = insert.indexOf('|');
     let ins = marker >= 0
-      ? it.insert.slice(0, marker) + it.insert.slice(marker + 1)
-      : it.insert;
+      ? insert.slice(0, marker) + insert.slice(marker + 1)
+      : insert;
     if (ctx.kind !== 'cmd' && !text.slice(off).includes('}')) ins += '}';
     seg.textContent = text.slice(0, start) + ins + text.slice(off);
     const caretAt = start + (marker >= 0 ? marker : ins.length);
@@ -2992,14 +3134,26 @@ function dashSpanText(s) {
   return srcToText(s).replace(/---/g, '—').replace(/--/g, '–');
 }
 
+// A line break typed in the inline editor. This editor runs with
+// white-space: normal, where the browser treats a raw \n or \r\n in a text
+// node as collapsible whitespace: typed at after an Enter, the next
+// character turned the break into a no-break space (an LF file) or left a
+// stray \r behind (a CRLF file). The break is carried by a character the
+// editing commands leave alone, shown like every other break of this
+// editor (collapsed), and written into the source as the block's
+// convention when the editor is read back (TESTING.md #25).
+const CE_BREAK = '\u2028';
+
+const endsWithBreak = s => /[\r\n\u2028]$/.test(s);
+
 // read-back for a plain/dash span the user edited: the slice's display
 // maps back onto the slice as atomic units (\r\n is one display space, a
 // dash run one typographic char), and the typed text is diffed against
 // what the span showed before — equal display chars emit their source
 // bytes, insertions emit the typed text, deleted display chars drop their
 // source units. Line endings and ties therefore survive an edit in their
-// span (register #18), a deleted break removes the whole pair, and a break
-// typed right where a break's display space sits collapses into the
+// span (register #18), a deleted break removes the whole pair, and a
+// break typed right where a break's display space sits collapses into the
 // source's own unit instead of doubling it.
 function ceUnmapText(slice, text, disp) {
   if (!text) return '';               // the span's content was wiped
@@ -3052,7 +3206,7 @@ function ceUnmapText(slice, text, disp) {
     if (op[0] === 'ins') { pending += tMid[op[1]]; continue; }
     if (op[0] === 'del') continue;
     const [st, run] = mapL[p + op[1]];
-    if ((pending.endsWith('\r') || pending.endsWith('\n')) &&
+    if (endsWithBreak(pending) &&
         (slice[st] === '\r' || slice[st] === '\n')) {
       // a break typed right where a break's display space sits would
       // double it — the typed break replaces the source's own unit
@@ -3061,7 +3215,7 @@ function ceUnmapText(slice, text, disp) {
     out += pending + slice.slice(st, st + run);
     pending = '';
   }
-  if (/[\r\n]/.test(pending) && sufSrc < slice.length &&
+  if (endsWithBreak(pending) && sufSrc < slice.length &&
       (slice[sufSrc] === '\r' || slice[sufSrc] === '\n')) {
     sufSrc += slice[sufSrc] === '\r' && slice[sufSrc + 1] === '\n' ? 2 : 1;
   }
@@ -3079,18 +3233,24 @@ function ceUnmapText(slice, text, disp) {
 // one plain text node, and a spans-only read returned '' — the typed text
 // was silently dropped and an empty source committed.
 function ceSourceFromDom(ref) {
+  // a typed break travels in the DOM as CE_BREAK — the browser rewrites a
+  // raw one at the next keystroke (register #25). Whatever node holds it,
+  // a bare text node, a raw span (text typed after a backslash) or an
+  // edited plain one, the source gets the block's convention
+  const eol = ref.block ? blockEol(ref.block) : '\n';
+  const typed = text => text.split(CE_BREAK).join(eol);
   let src = '';
   const walk = node => {
     for (const n of node.childNodes) {
-      if (n.nodeType === 3) { src += n.nodeValue; continue; }
+      if (n.nodeType === 3) { src += typed(n.nodeValue); continue; }
       if (n.nodeType !== 1) continue;
       if (n.dataset && n.dataset.s0 !== undefined) {
         const text = n.textContent;
         if (n.dataset.kind === 'atomic') { src += n.dataset.src; continue; }
-        if (n.dataset.kind === 'raw') { src += text; continue; }
+        if (n.dataset.kind === 'raw') { src += typed(text); continue; }
         const slice = n.dataset.src;
         const unedited = n.dataset.dash ? dashSpanText(slice) : srcToText(slice);
-        src += text === unedited ? slice : ceUnmapText(slice, text, unedited);
+        src += text === unedited ? slice : typed(ceUnmapText(slice, text, unedited));
         continue;  // a span owns its text — never descend into it
       }
       walk(n);     // wrapper elements without their own source slice
@@ -3229,8 +3389,14 @@ function commitTableQuick() {
   const q = tableQuickRef;
   if (!q) return;
   tableQuickRef = null;
-  const src = serializeTableRich(q.model);
-  if (src === q.original) { rerenderBlock(q.block); return; }
+  // the table goes back in the block's line endings, ending in the lone \r
+  // its last line had (a CRLF block's); compared with what it was built as
+  // when it opened (LF, no trailing break)
+  const src = serializeTableRich(q.model, blockEol(q.block)) +
+    (q.block.source.endsWith('\r') ? '\r' : '');
+  if (toEol(src, '\n').replace(/\n$/, '') === q.original) {
+    rerenderBlock(q.block); return;
+  }
   ppost(`/block/${q.id}/save`, {source: src}).then(res => {
     applyDoc(res.doc);
     toast('Table saved');
@@ -3346,8 +3512,13 @@ function reallyOpenInlineEdit(b, ev, sourceOverride, caretOff, capEdit) {
         'textAlign', 'color', 'marginBottom'])
       ec.style[prop] = cs[prop];
   }
-  state.inlineEdit = {id: b.id, block: b, ec,
-                      source: sourceOverride !== undefined ? sourceOverride : b.source,
+  // a CRLF block ends in a lone \r — the \n that completes the break sits
+  // in the separator after it. It is not part of what the editor shows: as
+  // a trailing space it sat in the caret's way and the read-back lost it.
+  // commitInlineEdit puts it back (register #25)
+  const full = sourceOverride !== undefined ? sourceOverride : b.source;
+  const shown = capEdit || !full.endsWith('\r') ? full : full.slice(0, -1);
+  state.inlineEdit = {id: b.id, block: b, ec, source: shown,
                       original: capEdit ? sourceOverride : b.source,
                       capEdit: capEdit || null, active: null, lastOff: null};
   ceRender(state.inlineEdit);
@@ -3463,14 +3634,15 @@ function reallyOpenInlineEdit(b, ev, sourceOverride, caretOff, capEdit) {
         return;
       }
       // keep the content one flat text flow; the break follows the block's
-      // own line-ending convention so a CRLF file stays CRLF (register #18)
+      // own line-ending convention — else its file's, so that a one-line
+      // block of a CRLF file stays CRLF too (register #18, #25). It goes in
+      // as CE_BREAK: see there for why not as the break itself
       e.preventDefault();
       const sel = getSelection();
       if (!sel.rangeCount) return;
       const r = sel.getRangeAt(0);
       r.deleteContents();
-      r.insertNode(document.createTextNode(
-        /\r\n/.test(state.inlineEdit.source) ? '\r\n' : '\n'));
+      r.insertNode(document.createTextNode(CE_BREAK));
       sel.collapseToEnd();
       ec.dispatchEvent(new Event('input', {bubbles: true}));
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -3516,7 +3688,12 @@ function reallyOpenInlineEdit(b, ev, sourceOverride, caretOff, capEdit) {
   ec.addEventListener('paste', e => {
     e.preventDefault();
     const text = (e.clipboardData || window.clipboardData).getData('text/plain');
-    document.execCommand('insertText', false, text);
+    // this editor shows a line break as a space, so a pasted one is a
+    // space. Handed to the editing command as it was, the breaks became
+    // <div>s and the read-back dropped them: the last word of a line came
+    // back glued to the first word of the next
+    document.execCommand('insertText', false,
+      text.replace(/[ \t]*(?:\r\n|[\r\n\u2028\u2029])+[ \t]*/g, ' '));
   });
 }
 
@@ -3526,7 +3703,10 @@ function commitInlineEdit() {
     if (!ref) return;
     state.inlineEdit = null;
     closeOrphanAutocomplete();
-    const src = reflowLongLines(ref.source);
+    // the lone \r a CRLF block ends in is not part of the edited text
+    // (reallyOpenInlineEdit): it is the block's last character again
+    const tailCr = ref.capEdit ? '' : ref.original.endsWith('\r') ? '\r' : '';
+    const src = reflowLongLines(ref.source, 120, blockEol(ref.block)) + tailCr;
     if (ref.capEdit) {
       // caption-only edit: splice the caption body back into the block
       // source — \label, graphics and the rest stay untouched
@@ -3796,11 +3976,14 @@ function attachAutocompleteCE(ec) {
     };
     // command templates carry a '|' caret marker (\section{|}) — strip it
     // and remember where the caret belongs; cite/ref keys get a closing
-    // brace appended only when the command's brace is still open
-    const marker = it.insert.indexOf('|');
+    // brace appended only when the command's brace is still open. A
+    // template's breaks go in as typed ones (CE_BREAK): the read-back
+    // writes them as the block does (register #25)
+    const insert = toEol(it.insert, '\n').split('\n').join(CE_BREAK);
+    const marker = insert.indexOf('|');
     let ins = marker >= 0
-      ? it.insert.slice(0, marker) + it.insert.slice(marker + 1)
-      : it.insert;
+      ? insert.slice(0, marker) + insert.slice(marker + 1)
+      : insert;
     const restRaw = cur.node.nodeValue.slice(cur.offset);
     if (cur.kind !== 'cmd' && !restRaw.includes('}')) ins += '}';
     const caretAt = cur.start + (marker >= 0 ? marker : ins.length);
@@ -4443,7 +4626,11 @@ async function expandEditorToSection(b) {
   ed.root.append(bar);
 
   const commit = async () => {
-    const src = reflowLongLines(ed.getValue());
+    // the textarea hands back LF breaks; the section gets its own back
+    // wherever nothing was typed (register #25)
+    const eol = eolOf(sec.source) || blockEol(b);
+    const src = reflowLongLines(taToBlock(ed.getValue(), sec.source, eol),
+      120, eol);
     if (src === state.edit.original) { closeEditor(); return; }
     const editRef = state.edit;
     try {
@@ -4460,7 +4647,7 @@ async function expandEditorToSection(b) {
   commitBtn.onclick = commit;
 
   const ta = el('textarea');
-  ta.value = sec.source;
+  ta.value = blockToTa(sec.source);
   ta.rows = Math.min(Math.max(sec.source.split('\n').length + 1, 6), 40);
   ta.spellcheck = false;
   attachAutoGrow(ta); // grow with the content, capped at 35% of the screen
@@ -4524,10 +4711,10 @@ function attachAutoGrow(ta, capVh) {
 // soften lines longer than 120 chars: wrap at the last space before the
 // limit; lines without a space (URLs, long math) are left untouched, and
 // nothing is ever joined — comment lines are never broken (a bare \n would
-// end the comment). New breaks follow the source's own convention, so a
-// CRLF file stays CRLF (register #18).
-function reflowLongLines(src, limit = 120) {
-  const nl = src.includes('\r\n') ? '\r\n' : '\n';
+// end the comment). New breaks follow `eol`, or the source's own convention
+// when none is given, so a CRLF file stays CRLF (register #18).
+function reflowLongLines(src, limit = 120, eol = '') {
+  const nl = eol || (src.includes('\r\n') ? '\r\n' : '\n');
   return src.split('\n').map(line => {
     const cr = line.endsWith('\r') ? '\r' : '';
     const body = cr ? line.slice(0, -1) : line;
@@ -4946,7 +5133,10 @@ function buildEditor(b, kind, freshOpts) {
   ed.root.append(bar);
 
   const commit = async () => {
-    const src = reflowLongLines(ed.getValue());
+    // every editor builds its source with LF breaks (a textarea hands back
+    // no other); the block gets it back in its own line endings (#25)
+    const eol = blockEol(b);
+    const src = reflowLongLines(taToBlock(ed.getValue(), b.source, eol), 120, eol);
     if (src === state.edit.original) { closeEditor(); return; }
     const editRef = state.edit;
     if (editRef.kind === 'math') dismissMathKeyboard(editRef.root.root);
@@ -4975,7 +5165,7 @@ function buildEditor(b, kind, freshOpts) {
     }
     bar.append(el('span', 'hint', 'Ctrl+Enter saves · Esc cancels'));
     const ta = el('textarea');
-    ta.value = b.source;
+    ta.value = blockToTa(b.source);
     if (freshOpts && freshOpts.fresh) {
       // freshly inserted: show the on-disk skeleton as a greyed hint,
       // not as pre-selected text; saving empty keeps the skeleton
@@ -5657,7 +5847,8 @@ function showInsertMenu(b, ev) {
       // '|' marks where the caret should land after insertion (stripped
       // before writing the skeleton to disk)
       const caret = tmpl.indexOf('|');
-      const src = caret >= 0 ? tmpl.replace('|', '') : tmpl;
+      // the template's breaks go in as the block's file writes them (#25)
+      const src = toEol(caret >= 0 ? tmpl.replace('|', '') : tmpl, blockEol(b));
       try {
         const res = await ppost('/block/insert', {after: b.id, source: src});
         applyDoc(res.doc);
@@ -5743,10 +5934,16 @@ async function openRaw(path) {
   });
   saveBtn.onclick = async () => {
     try {
+      // the textarea hands back LF breaks; the file gets its own back
+      // wherever nothing was typed (register #25)
+      const eol = fileEol(path);
+      const text = reflowLongLines(withOriginalEol(ta.value, data.source, eol),
+        120, eol);
+      if (text === data.source) { close(); return; }    // nothing to save
       const res = await papi('/file', {
         method: 'PUT',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({path, source: reflowLongLines(ta.value)}),
+        body: JSON.stringify({path, source: text}),
       });
       close();
       applyDoc(res.doc);
