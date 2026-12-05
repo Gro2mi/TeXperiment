@@ -5,7 +5,8 @@
 // ~/.texperiment config or proof dictionaries.
 import {spawn} from 'node:child_process';
 import {execFileSync} from 'node:child_process';
-import {cpSync, mkdtempSync, readFileSync, writeFileSync, existsSync} from 'node:fs';
+import {cpSync, mkdtempSync, readFileSync, writeFileSync, existsSync,
+        rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -33,6 +34,21 @@ function git(dir, ...args) {
     ['-c', 'user.email=e2e@test', '-c', 'user.name=E2E',
      '-c', 'core.autocrlf=false', ...args],
     {cwd: dir, stdio: 'pipe'}).toString();
+}
+
+// Windows denies the removal for a moment while the killed server's handles
+// close (and git leaves its object files read-only): a few attempts, and
+// a folder that will not go is left alone rather than failing the run
+const REMOVE_DELAYS = [0, 200, 500, 1000, 2000];
+async function removeDir(dir) {
+  for (const delay of REMOVE_DELAYS) {
+    if (delay) await new Promise(r => setTimeout(r, delay));
+    try {
+      rmSync(dir, {recursive: true, force: true});
+      return;
+    } catch (e) { /* in use still — try again */ }
+  }
+  console.warn(`e2e: could not remove ${dir}`);
 }
 
 async function waitReady(baseUrl, timeoutMs) {
@@ -82,6 +98,7 @@ export async function startServer() {
     await waitReady(baseUrl, 30000);
   } catch (e) {
     proc.kill();
+    await removeDir(workDir);
     throw new Error(`server startup failed:\n${log}`, {cause: e});
   }
   const projects = await (await fetch(baseUrl + '/api/projects')).json();
@@ -122,6 +139,9 @@ export async function startServer() {
         proc.on('exit', r);
         setTimeout(r, 3000);
       });
+      // the throwaway project goes with its server. It used to stay in the
+      // temp folder: one per run and one more per retried worker
+      await removeDir(workDir);
     },
   };
 }
