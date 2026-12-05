@@ -1101,10 +1101,10 @@ test('proofreading finds a misspelling and the chip fix rewrites it',
        b.source.includes('mispelled words')));
     await apiSaveBlock(srv, para.id,
       'Proofreading finds mispelled words in this paragraph.');
-    // an API-side save is a server self-write: the watcher suppresses
-    // its own events for 1.5 s (should_process), so NO WS reload ever
-    // arrives — pull the doc explicitly, exactly like the app does with
-    // the save response a UI edit gets
+    // an API-side save is a server self-write: the watcher rebuilds and
+    // finds the model unchanged, so NO WS reload ever arrives — pull the
+    // doc explicitly, exactly like the app does with the save response a
+    // UI edit gets
     // string form: refreshDoc is an app global, invisible to eslint in a
     // function callback (same convention as the waitForFunction strings)
     await page.evaluate('refreshDoc()');

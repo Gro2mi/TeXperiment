@@ -801,18 +801,23 @@ def create_app(initial_mains=(), port=8080, proof_engine=None, engine='auto'):
                 changed = proj.store.rebuild()
             except Exception:
                 return
-            # should_process drops our own writes for 1.5 s, measured when
-            # the event arrives, and remembers only the last write: a slow
-            # machine delivers the event later, and a second file's write
-            # is not covered at all. The rebuild then yields the model the
-            # write already produced — nothing changed for the client, and
-            # a reload would rebuild its panels under the pointer and flag
-            # the user's own save as a change on disk
+            # our own write arrives here too (the .tex watcher filters
+            # nothing): the rebuild yields the model the write already
+            # produced — nothing changed for the client, and a reload would
+            # rebuild its panels under the pointer and flag the user's own
+            # save as a change on disk
             if not changed:
                 return
             broadcast({'type': 'reload', 'project': proj.id, 'doc': proj.store.doc})
 
-        watcher.start_watcher(proj.store.root, should_process, on_change)
+        # the .bib and figure watchers keep the cheap own-write filter. The
+        # .tex watcher takes every event: that filter is measured when the
+        # event arrives, and it swallowed a real external change that
+        # followed the app's own write to the same file closely (a
+        # formatter run on save, a sync client). on_change decides by the
+        # model — our own write rebuilds to the model the write already
+        # produced and reloads nobody
+        watcher.start_watcher(proj.store.root, lambda path: True, on_change)
 
         def on_bib_change():
             # citation data only — no LaTeX run, no doc rebuild; the

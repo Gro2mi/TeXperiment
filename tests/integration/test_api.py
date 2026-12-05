@@ -765,3 +765,33 @@ def test_watcher_does_not_reload_for_an_own_write_seen_late(demo_project):
         assert ch2.read_bytes().count(own.encode()) == 1
         reloads = [m for m in msgs if m.get('type') == 'reload']
         assert reloads == [], reloads
+
+
+def test_external_change_right_after_an_own_write_is_reloaded(demo_project):
+    """A formatter that runs on save, or a sync client, can rewrite a file
+    a moment after the app's own write to it. The old own-write filter
+    (same path, 1.5 s, measured at event time) swallowed that change as
+    our own: the model went stale and nothing reload it. The watcher now
+    judges by the model instead."""
+    app = create_app([str(demo_project / 'main.tex')], port=9999,
+                     proof_engine='spellcheck')
+    with TestClient(app) as c:
+        pid = c.get('/api/projects').json()[0]['id']
+        bid = bid_by_prefix(c, pid, 'Chapter two arrives', file='chapters/ch2.tex')
+        ch2 = demo_project / 'chapters' / 'ch2.tex'
+        with c.websocket_connect('/ws') as ws:
+            r = c.post(f'/api/project/{pid}/block/{bid}/save',
+                       json={'source': 'Saved by the app.'})
+            assert r.status_code == 200
+            # another program rewrites the file at once, inside the old window
+            raw = ch2.read_bytes()
+            assert b'Saved by the app.' in raw
+            ch2.write_bytes(raw.replace(b'Saved by the app.',
+                                        b'Rewritten by another program.'))
+            msgs = ws_messages(ws, timeout=3.0)
+        sources = [b['source'] for b in
+                   c.get(f'/api/project/{pid}/doc').json()['blocks']]
+        assert any('Rewritten by another program.' in s for s in sources), \
+            'the external change was swallowed as our own write'
+        assert any(m.get('type') == 'reload' and m.get('self') is None
+                   for m in msgs), msgs

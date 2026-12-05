@@ -549,3 +549,17 @@ surrounding code — entries move out when fixed:
     real-watcher WebSocket tests in `test_api.py`. Intended side effect:
     a `.tex` event that leaves the model unchanged (a touch, a change in
     a file outside the document) no longer reloads clients.
+24. **Fixed** (found by the #21 smoke tests' setup): an external change
+    that followed the app's own write to the same file closely was
+    swallowed as that own write — the `.tex` watcher's `should_process`
+    filter (same path, 1.5 s, measured when the event arrives). A
+    formatter that runs on save or a sync client rewrites files exactly
+    then: the model stayed stale and nothing reloaded it (red on the old
+    code: an API save followed at once by an external rewrite of the same
+    file — the doc never showed the rewrite). The filter's job — not
+    reloading clients for own writes — has been done by the model
+    comparison since #23, so the `.tex` watcher now takes every event and
+    `on_change` alone decides; the cost is one more parse per own save.
+    The `.bib` and figure watchers keep the filter (their callbacks are
+    cheap refreshes). Pinned in `test_api.py`
+    (`test_external_change_right_after_an_own_write_is_reloaded`).
