@@ -10,6 +10,8 @@ import subprocess
 import threading
 
 from .parser import parse_file
+from .resolver import read_text_preserve
+from .storage import line_endings, to_line_endings
 
 
 class GitError(Exception):
@@ -444,7 +446,9 @@ def _file_texts(store, rel):
         idx = idx.decode(enc or 'utf-8', errors='replace')
     except GitError:
         idx = None
-    cur = (store.root / rel).read_text(encoding=enc or 'utf-8', errors='replace')
+    # with its newline bytes intact — read_text folds CRLF to LF, and the
+    # model's block offsets count every byte (TESTING.md #21)
+    cur = read_text_preserve(store.root / rel)[0]
     return head, idx, cur
 
 
@@ -474,10 +478,95 @@ def _splice_region(text, span, replacement):
     return text[:s] + replacement + text[e:]
 
 
+def _after_break(text, pos):
+    """`pos` moved past the line break starting there, if there is one. The
+    \\n that ends a CRLF block's last line sits in the gap behind the
+    block, behind the \\r its source ends in (TESTING.md #21): text that
+    starts in that gap starts behind the pair."""
+    if text[pos:].startswith('\r\n'):
+        return pos + 2
+    return pos + 1 if text[pos:].startswith('\n') else pos
+
+
+def _crossing(text, eol_from, eol_to):
+    """A text on its way from a file of one line-ending convention into a
+    text of another: unchanged when both are the same — git stores such a
+    file byte for byte, a lone LF included — and in the other's convention
+    when they differ, as core.autocrlf=true keeps an LF blob beside a CRLF
+    file."""
+    return text if eol_from == eol_to else to_line_endings(text, eol_to)
+
+
+def _block_over(src, eol_from, eol_to, gap):
+    """A block's source on its way from one text into another. In a CRLF
+    text a source ends in the \\r of the break after it, whose \\n starts
+    the gap behind the block in either text (TESTING.md #21): converted,
+    the source ends in that \\r before CRLF and without it before LF."""
+    if eol_from == eol_to:
+        return src
+    body = src[:-1] if src.endswith('\r') else src
+    half = '\r' if eol_to == '\r\n' and gap.startswith('\n') else ''
+    return to_line_endings(body, eol_to) + half
+
+
+def _neighbours(known, j):
+    """The nearest block before and after j that `known` (current block
+    indexes) holds — None where there is none."""
+    before = [k for k in known if k < j]
+    after = [k for k in known if k > j]
+    return max(before) if before else None, min(after) if after else None
+
+
+def _between(text, body_start, p_span, n_span):
+    """(start, end) in `text` of what lies between the blocks with the
+    spans `p_span` and `n_span`: behind the line that ends the first, up
+    to the second — from the body's start, behind the lead, or to the end
+    of the file where a neighbour is missing."""
+    s = _after_break(text, p_span[1]) if p_span else body_start
+    return s, n_span[0] if n_span else len(text)
+
+
+def _tail_behind(base, base_spans, aligned, j, end, src_block):
+    """The index text from `end` — behind the counterpart of block j — on,
+    without the blocks that block j swallowed. The alignment pairs a
+    replaced run of blocks by position, so a paragraph that took its
+    neighbours in is paired with the first of the paragraphs it came
+    from, and the others have no counterpart. One whose text the new
+    source holds was merged into the block and goes with it, together
+    with the gap in front of it; a block that was merely deleted is not
+    this block's change and stays."""
+    at = {sp: k for k, sp in enumerate(base_spans)}
+    i = at[aligned[j]]
+    n = min((k for k in aligned if k > j), default=None)
+    stop = at[aligned[n]] if n is not None else len(base_spans)
+    held = _norm_src(src_block)
+    kept, pos = [], end
+    for u in range(i + 1, stop):
+        u_end = base_spans[u][1]
+        text = _norm_src(base[base_spans[u][0]:u_end])
+        if text and text in held:
+            pos = u_end                  # the gap in front and the block go
+        else:
+            kept.append(base[pos:u_end])
+            pos = u_end
+    kept.append(base[pos:])
+    return ''.join(kept)
+
+
 def _block_stage_content(store, rel, block_id, target):
-    """File content where ONLY the given block differs from `target`
-    ('index' for staging, 'head' for unstaging). None when the block has
-    no counterpart in the target or nothing would change."""
+    """(index content, working file content) with only the given block put
+    back from `target` — 'index' when staging: the block takes its working
+    text into the index; 'head' when unstaging or discarding: HEAD's
+    block returns. The working file content is None for staging, which
+    never touches the file. None when the block has no counterpart in the
+    target or nothing would change.
+
+    The content is assembled from texts of different origin — the block's
+    new text is the working file's, the rest an index or HEAD blob — and
+    with core.autocrlf=true those differ in their line endings: LF blobs
+    beside CRLF files. Whatever crosses over is written in the convention
+    of the text it enters, and nothing lands inside the break that ends a
+    neighbour's last line."""
     is_main = rel == store.doc['main']
     head, idx, cur = _file_texts(store, rel)
     # both targets build on the index: staging splices the current
@@ -485,6 +574,8 @@ def _block_stage_content(store, rel, block_id, target):
     base = idx
     if base is None:
         return None
+    base_eol = line_endings(base)
+    cur_eol = line_endings(cur)
     base_spans = _parse_spans(base, is_main)
     cur_blocks = [b for b in store.doc['blocks'] if b['file'] == rel]
     j = next((k for k, b2 in enumerate(cur_blocks) if b2['id'] == block_id), None)
@@ -494,28 +585,40 @@ def _block_stage_content(store, rel, block_id, target):
     m = _align(base_spans, base, cur_sources)
     span = m.get(j)
     src_block = cur_sources[j]
+
+    def cur_span(k):
+        return None if k is None else (cur_blocks[k]['start'], cur_blocks[k]['end'])
+
     if target == 'index':
-        # stage this block: index content with our block's current source
+        # stage this block: index content with our block's current text
         if span is not None:
             s, e = span
-            out = base[:s] + src_block + base[e:]
+            out = base[:s] + _block_over(src_block, cur_eol, base_eol,
+                                         base[e:]) + _tail_behind(
+                base, base_spans, m, j, e, src_block)
         else:
-            # new block: insert next to its aligned neighbors
-            pos = None
-            for k in range(j - 1, -1, -1):
-                if k in m:
-                    pos = m[k][1]
-                    break
-            if pos is None:
-                for k in range(j + 1, len(cur_sources)):
-                    if k in m:
-                        pos = m[k][0]
-                        break
-            out = (base[:pos] + src_block + base[pos:]) if pos is not None else None
-        if out is not None and _norm_src(out) == _norm_src(base):
+            # a new block: its text goes in between the nearest blocks the
+            # index knows, with the working file's gaps around it, where
+            # the one gap between those neighbours was
+            p, n = _neighbours(m, j)
+            if p is None and n is None:
+                return None
+            cs, ce = _between(cur, cur_blocks[0]['start'],
+                              cur_span(p), cur_span(n))
+            bs, be = _between(base, base_spans[0][0] if base_spans else 0,
+                              m.get(p), m.get(n))
+            out = (base[:bs] + _crossing(cur[cs:ce], cur_eol, base_eol) +
+                   base[be:])
+        if _norm_src(out) == _norm_src(base):
             return None  # nothing would change
-        return out
-    # unstage this block: index content with our block reverted to HEAD
+        return out, None
+
+    # unstage this block: the index with HEAD's block back — and the
+    # working file with nothing but this block reverted, its other
+    # changes as they are
+    if head is None:
+        return None  # nothing committed: nothing to go back to
+    head_eol = line_endings(head)
     head_spans = _parse_spans(head, is_main)
     hm = _align(head_spans, head, cur_sources)
     hspan = hm.get(j)
@@ -524,22 +627,25 @@ def _block_stage_content(store, rel, block_id, target):
     s, e = span
     if hspan is not None:
         old_src = head[hspan[0]:hspan[1]]
-        return base[:s] + old_src + base[e:]
-    # block is new (not in HEAD): remove it from the index content
-    pos_s = pos_e = None
-    for k in range(j - 1, -1, -1):
-        if k in m:
-            pos_s = m[k][1]
-            break
-    for k in range(j + 1, len(cur_sources)):
-        if k in m:
-            pos_e = m[k][0]
-            break
-    if pos_s is not None:
-        return base[:pos_s] + base[pos_e:]
-    if pos_e is not None:
-        return base[:pos_e]
-    return None
+        out = base[:s] + _block_over(old_src, head_eol, base_eol,
+                                     base[e:]) + base[e:]
+        blk = cur_blocks[j]
+        work = (cur[:blk['start']] +
+                _block_over(old_src, head_eol, cur_eol, cur[blk['end']:]) +
+                cur[blk['end']:])
+        return out, work
+    # the block is new (not in HEAD): it goes, with the gaps around it, and
+    # HEAD's gap between its neighbours returns — in the index and on disk
+    p, n = _neighbours({k for k in m if k in hm}, j)
+    hs, he = _between(head, head_spans[0][0] if head_spans else 0,
+                      hm.get(p), hm.get(n))
+    gap = head[hs:he]
+    bs, be = _between(base, base_spans[0][0] if base_spans else 0,
+                      m.get(p), m.get(n))
+    cs, ce = _between(cur, cur_blocks[0]['start'], cur_span(p), cur_span(n))
+    out = base[:bs] + _crossing(gap, head_eol, base_eol) + base[be:]
+    work = cur[:cs] + _crossing(gap, head_eol, cur_eol) + cur[ce:]
+    return out, work
 
 
 def _stage_blob(store, rel, content):
@@ -574,7 +680,7 @@ def stage_block(store, block_id):
     out = _block_stage_content(store, rel, block_id, 'index')
     if out is None:
         return False
-    _stage_blob(store, rel, out)
+    _stage_blob(store, rel, out[0])
     return True
 
 
@@ -582,7 +688,8 @@ def discard_block(store, block_id):
     """Revert exactly this block's change everywhere: worktree and index
     go back to HEAD for this block (a new block disappears). The change
     is gone entirely — staged or not. Returns (rel, content) for the
-    caller to write, or None when nothing would change."""
+    caller to write — the working file as it is, this block back from
+    HEAD — or None when nothing would change."""
     blk = next((b for b in store.doc['blocks'] if b['id'] == block_id), None)
     if blk is None:
         raise ValueError('block not found')
@@ -590,8 +697,8 @@ def discard_block(store, block_id):
     out = _block_stage_content(store, rel, block_id, 'head')
     if out is None:
         return None
-    _stage_blob(store, rel, out)  # index follows HEAD for this block
-    return rel, out
+    _stage_blob(store, rel, out[0])  # index follows HEAD for this block
+    return rel, out[1]
 
 
 def unstage_block(store, block_id):
@@ -604,5 +711,5 @@ def unstage_block(store, block_id):
     out = _block_stage_content(store, rel, block_id, 'head')
     if out is None:
         return False
-    _stage_blob(store, rel, out)
+    _stage_blob(store, rel, out[0])
     return True

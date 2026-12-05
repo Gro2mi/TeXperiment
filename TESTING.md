@@ -112,7 +112,11 @@ Biggest historical bug cluster, and it writes to the user's repo.
   the worktree** (hash-object + update-index only; `discard_block`
   returns the content the server writes). Plus `commit_file` path
   limiting, `commit(paths)`, push to a bare remote, and `discard`
-  refusing foreign paths across project subdirectories.
+  refusing foreign paths across project subdirectories. Since register
+  #27 the block-granular operations also run in a repo with LF blobs
+  beside CRLF files (`autocrlf_repo`, what `core.autocrlf=true` gives a
+  Windows checkout): what each writes to the index and to disk, read
+  back as bytes (`git_bytes` — text mode folds the CRs away).
 - **Fixed during M2** (regression-first, register #1): the duplicate
   `_norm_src` in `gitops.py` shadowed the CRLF-aware definition, so a
   *clean* CRLF checkout flagged 23 of 33 demo blocks as changed vs HEAD.
@@ -622,3 +626,38 @@ surrounding code — entries move out when fixed:
     (`.github/workflows/build.yml`) installs the same unpinned files on
     a fresh runner; no build ran in the window (its last runs are the
     `v0.2.0` builds of 2026-11-20).
+27. **Fixed** (found by the #25 work — per-block git operations): stage,
+    unstage and discard of one block assemble the index or the working
+    file from texts of different origin: the block's new text is the
+    working file's, its surroundings an index or HEAD blob. Measured in
+    real repositories: (a) with `core.autocrlf=true` (the Git for Windows
+    default — LF blobs beside CRLF files) staging a block spliced its
+    CRLF bytes into the LF index text: a mixed blob, and the commit made
+    from it a mixed file in the repository; (b) discarding a block wrote
+    the working file over with the index text — a CRLF file came back
+    all-LF; (c) that write never had the other blocks' unstaged edits:
+    discarding one block wiped them from disk; (d) a new block was put
+    right behind its predecessor's span, before the break that ends that
+    block's last line — staged, it was glued onto that line (`…
+    figures.A brand new…`), behind a lone `\r` in a CRLF file — and
+    taken out again (unstage, discard) it lost both gaps around it and
+    left its neighbours glued together; (e) a paragraph that had
+    swallowed its neighbour (two committed paragraphs, one in the
+    working file) was paired with the first of the two: staged, the
+    other stayed in the index — its text twice in the commit. None of
+    it was pinned: the module's repos keep blobs equal to the working
+    bytes, and the one new-block test only looked for the text in the
+    staged diff. Fix (`gitops._block_stage_content`): a block's text
+    crosses from one text into another unchanged when both share their
+    line-ending convention — git stores such a file byte for byte — and
+    converted when they differ, the `\r` that ends a CRLF block going
+    before CRLF text and not before LF text; a new block takes the
+    working file's gaps around it into the place of the one gap its
+    neighbours had; discard hands the server the working file as it is
+    with only that block back from HEAD; a swallowed neighbour whose text
+    the new source holds goes with its block, a merely deleted one stays
+    unstaged. Pinned in `test_gitops_repo.py` (eight tests, seven red on
+    the old code; the eighth pins that a deleted neighbour stays). Left
+    as it is: which bytes git would store for a file that is already
+    mixed — the rule goes by each file's majority convention, which is
+    what `git add` does for a consistent file.

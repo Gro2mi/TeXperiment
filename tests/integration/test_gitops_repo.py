@@ -6,10 +6,11 @@ disabled so blobs equal worktree bytes on every machine and platform).
 writes blobs via hash-object + update-index and must NEVER touch the
 worktree.
 """
+import re
 import subprocess
 
 import pytest
-from helpers import find_block
+from helpers import find_block, set_line_endings
 
 from texperiment import gitops
 from texperiment.gitops import GitError
@@ -19,6 +20,14 @@ from texperiment.server import Store
 def git(root, *args):
     p = subprocess.run(['git', *args], cwd=str(root), capture_output=True,
                        text=True, encoding='utf-8', errors='replace')
+    assert p.returncode == 0, f'git {args}: {p.stderr}'
+    return p.stdout
+
+
+def git_bytes(root, *args):
+    """git's output as bytes — `git` above reads it as text, which folds
+    CRLF to LF and hides exactly what the line-ending tests look for."""
+    p = subprocess.run(['git', *args], cwd=str(root), capture_output=True)
     assert p.returncode == 0, f'git {args}: {p.stderr}'
     return p.stdout
 
@@ -419,6 +428,203 @@ def test_stage_unstage_discard_unknown_block_raise(store):
                gitops.discard_block):
         with pytest.raises(ValueError):
             fn(store, 'no-such-block')
+
+
+# -- per-block git operations and the file's bytes -------------------------------------
+#
+# These build the index or the working file from texts of different origin:
+# the block's text comes from the working file, its surroundings from the
+# index or HEAD. Four ways to damage a file were measured here: a block's
+# bytes crossing over in the other side's line-ending convention, the
+# working file written over with index text, a new block glued to its
+# neighbour, and a swallowed neighbour duplicated.
+
+@pytest.fixture
+def autocrlf_repo(git_repo):
+    """LF blobs beside CRLF working files — what core.autocrlf=true gives a
+    Windows checkout (the default of Git for Windows). The module's other
+    repos keep blobs equal to the working bytes."""
+    set_line_endings(git_repo, 'lf')
+    git(git_repo, 'add', '-A')
+    git(git_repo, 'commit', '--amend', '--no-edit')
+    git(git_repo, 'config', 'core.autocrlf', 'true')
+    set_line_endings(git_repo, 'crlf')
+    # git compares a file's size with the index before its contents: the
+    # rewritten files differ in size from what `add` recorded, so status
+    # reports them modified until `add` has refreshed the stat data (it
+    # stages nothing — the clean filter maps each file onto its blob)
+    git(git_repo, 'add', '-A')
+    assert git(git_repo, 'status', '--porcelain') == ''
+    return git_repo
+
+
+EULER = 'The Euler identity follows from the exponential series:'
+
+
+def test_stage_block_writes_the_block_in_the_index_convention(autocrlf_repo):
+    # the block's working text is CRLF and the index text LF: spliced in
+    # as it was, the staged blob — and the commit made from it — was the
+    # LF file with CRLF inside one block (TESTING.md #25)
+    store = Store(autocrlf_repo / 'main.tex')
+    rel = 'chapters/ch1.tex'
+    b = find_block(store, 'The Euler identity', file=rel)
+    store.op_save(b['id'], b['source'][:-1] + '\r\nA line added.\r')
+    store = Store(autocrlf_repo / 'main.tex')
+    b = find_block(store, 'The Euler identity', file=rel)
+    assert b['source'].endswith('\r\nA line added.\r')
+
+    assert gitops.stage_block(store, b['id']) is True
+
+    head = git_bytes(autocrlf_repo, 'show', 'HEAD:./' + rel)
+    index = git_bytes(autocrlf_repo, 'show', ':./' + rel)
+    assert index == head.replace(EULER.encode(), (EULER + '\nA line added.').encode())
+    assert b'\r' not in index
+
+
+def test_discard_block_keeps_the_working_files_line_endings(autocrlf_repo):
+    # the working file was written over with the index text — LF, in the
+    # blobs' convention: one discard turned a whole CRLF file into LF
+    store = Store(autocrlf_repo / 'main.tex')
+    rel = 'chapters/ch1.tex'
+    before = worktree_bytes(store, rel)
+    b = find_block(store, 'The Euler identity', file=rel)
+    store.op_save(b['id'], b['source'][:-1] + '\r\nA line to discard.\r')
+    store = Store(autocrlf_repo / 'main.tex')
+    b = find_block(store, 'The Euler identity', file=rel)
+    assert b['source'].endswith('\r\nA line to discard.\r')
+
+    out = gitops.discard_block(store, b['id'])
+
+    assert out is not None and out[0] == rel
+    assert out[1].encode('utf-8') == before
+    assert git_bytes(autocrlf_repo, 'show', ':./' + rel) == \
+        git_bytes(autocrlf_repo, 'show', 'HEAD:./' + rel)
+
+
+def test_discard_block_leaves_another_blocks_unstaged_edit_alone(git_repo):
+    # "revert exactly this block's change": the working file was written
+    # from the index text, which never had the other block's unstaged
+    # edit — discarding one block wiped it from disk
+    rel = 'chapters/ch2.tex'
+    store = Store(git_repo / 'main.tex')
+    a = find_block(store, 'Chapter two arrives', file=rel)
+    store.op_save(a['id'], 'Chapter two, to be discarded.')
+    b = find_block(store, 'A plain tabular block', file=rel)
+    store.op_save(b['id'], 'A plain tabular block, an unstaged edit that must survive.')
+    store = Store(git_repo / 'main.tex')
+    a = find_block(store, 'Chapter two, to be discarded', file=rel)
+
+    out = gitops.discard_block(store, a['id'])
+
+    (store.root / rel).write_bytes(out[1].encode('utf-8'))
+    store.rebuild()
+    after = [x['source'] for x in store.doc['blocks'] if x['file'] == rel]
+    assert any(s.startswith('A plain tabular block, an unstaged edit')
+               for s in after)
+    assert not any('to be discarded' in s for s in after)
+    assert 'an unstaged edit' not in git(store.root, 'diff', '--cached', '--', rel)
+
+
+@pytest.mark.parametrize('endings', ['lf', 'crlf'])
+def test_stage_block_new_block_keeps_the_paragraphs_apart(store, endings):
+    # the new source was inserted right behind the previous block's span,
+    # before the break that ends its last line: glued onto that line, and
+    # behind a lone \r in a CRLF file
+    set_line_endings(store.root, endings)
+    git(store.root, 'add', '-A')                       # blobs follow the files
+    git(store.root, 'commit', '--amend', '--no-edit')
+    store = Store(store.root / 'main.tex')
+    rel = 'chapters/ch2.tex'
+    b = find_block(store, 'Chapter two arrives', file=rel)
+    store.op_insert(b['id'], 'A brand new staged paragraph.')
+    store = Store(store.root / 'main.tex')
+    new = find_block(store, 'A brand new staged paragraph', file=rel)
+
+    assert gitops.stage_block(store, new['id']) is True
+
+    # the file's only change is staged: the index holds the working file
+    assert git_bytes(store.root, 'show', ':./' + rel) == worktree_bytes(store, rel)
+
+
+def test_unstage_and_discard_new_block_leave_the_neighbours_as_they_were(store):
+    # taking a new block out removed both gaps around it: its neighbours
+    # were left glued together, in the index and on disk
+    rel = 'chapters/ch2.tex'
+    head_bytes = git_bytes(store.root, 'show', 'HEAD:./' + rel)
+    b = find_block(store, 'Chapter two arrives', file=rel)
+    store.op_insert(b['id'], 'A brand new paragraph, staged then taken back.')
+    store = Store(store.root / 'main.tex')
+    new = find_block(store, 'A brand new paragraph, staged then taken back.',
+                     file=rel)
+    gitops.stage_block(store, new['id'])
+
+    assert gitops.unstage_block(store, new['id']) is True
+    assert git_bytes(store.root, 'show', ':./' + rel) == head_bytes
+    assert 'staged then taken back' in worktree_text(store, rel)
+
+    gitops.stage_block(store, new['id'])
+    out = gitops.discard_block(store, new['id'])
+    assert out is not None and out[0] == rel
+    (store.root / rel).write_bytes(out[1].encode('utf-8'))
+    assert worktree_bytes(store, rel) == head_bytes
+    assert git_bytes(store.root, 'show', ':./' + rel) == head_bytes
+
+
+def merge_two_paragraphs(store, rel):
+    """Two committed paragraphs become one in the working file."""
+    b = find_block(store, 'Chapter two arrives', file=rel)
+    first = store.op_insert(b['id'], 'First half of a paragraph to merge.')
+    store.op_insert(first, 'Second half, its neighbour.')
+    git(store.root, 'add', '-A')
+    git(store.root, 'commit', '-q', '-m', 'two paragraphs')
+    raw = worktree_bytes(store, rel).decode('utf-8')
+    # whatever line endings the inserts got, the two paragraphs are
+    # separated by line breaks and nothing else
+    two = re.search(r'First half of a paragraph to merge\.[\r\n]+'
+                    r'Second half, its neighbour\.', raw)
+    assert two, 'both paragraphs are in the file, one after the other'
+    (store.root / rel).write_bytes(
+        raw.replace(two.group(0), 'First half of a paragraph to merge. '
+                                  'Second half, its neighbour.').encode('utf-8'))
+    store.rebuild()
+    return find_block(store, 'First half of a paragraph to merge. Second half',
+                      file=rel)
+
+
+def test_stage_block_of_a_merged_paragraph_takes_the_swallowed_one_along(store):
+    # the working file's paragraph took the place of its first half in the
+    # index — and the second half stayed there as well: its text twice in
+    # what the commit would have held
+    rel = 'chapters/ch2.tex'
+    merged = merge_two_paragraphs(store, rel)
+
+    assert gitops.stage_block(store, merged['id']) is True
+
+    index = git_bytes(store.root, 'show', ':./' + rel)
+    assert index.count(b'Second half, its neighbour.') == 1
+    # the merge is the file's only change: the index holds the working file
+    assert index == worktree_bytes(store, rel)
+
+
+def test_stage_block_leaves_a_deleted_neighbour_unstaged(store):
+    # a block that was deleted is not its neighbour's change: staging the
+    # edited heading does not stage the deletion next to it
+    rel = 'chapters/ch2.tex'
+    gone = find_block(store, 'A plain tabular block', file=rel)
+    store.op_delete(gone['id'])
+    sec = find_block(store, '\\subsection{Tables}', file=rel)
+    store.op_save(sec['id'], sec['source'].replace(
+        'Tables}', 'Tables and more}'))             # ending kept as it is
+    store = Store(store.root / 'main.tex')
+    sec = find_block(store, '\\subsection{Tables and more}', file=rel)
+
+    assert gitops.stage_block(store, sec['id']) is True
+
+    head = git_bytes(store.root, 'show', 'HEAD:./' + rel)
+    index = git_bytes(store.root, 'show', ':./' + rel)
+    assert index == head.replace(b'\\subsection{Tables}',
+                                 b'\\subsection{Tables and more}')
+    assert b'A plain tabular block' in index
 
 
 # -- commits and push ----------------------------------------------------------------

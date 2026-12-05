@@ -25,6 +25,18 @@ class ConflictError(Exception):
     """Raised when a block edit cannot be anchored in the current file."""
 
 
+def line_endings(text):
+    """The line-ending convention of a text: '\\r\\n' or '\\n', whichever kind
+    of break it has more of (LF when it has none or a tie)."""
+    crlf = text.count('\r\n')
+    return '\r\n' if crlf > text.count('\n') - crlf else '\n'
+
+
+def to_line_endings(text, eol):
+    """Every break of a text (CRLF, a lone \\r or LF) in one convention."""
+    return text.replace('\r\n', '\n').replace('\r', '\n').replace('\n', eol)
+
+
 class FileStore:
     def __init__(self, root):
         self.root = Path(root)
